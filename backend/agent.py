@@ -17,6 +17,7 @@ from backend.platform_control import (
     capture_screen_b64,
     capture_zoom_crop_b64,
     execute_action,
+    get_installed_apps_hint,
     get_logical_screen_size,
     get_narrow_window_at,
     get_open_windows_summary,
@@ -52,8 +53,8 @@ Allowed actions:
 - {{"action":"done","reason":"completed","say":"brief confirmation"}}
 Tips:
 - Use the "Open windows" list (when provided) to know exact window locations (e.g., Microsoft Edge vs Google Chrome) before clicking or switching apps.
-- Always use {{"action":"open_app","name":"..."}} to open or focus {OS_NAME} apps instead of hunting in the {DOCK_NAME}.
-- To open or navigate to a specific website or URL (especially in a specific browser like Edge or Chrome), ALWAYS use {{"action":"open_url","url":"https://...","browser":"edge"}} directly in one step instead of clicking the address bar.
+- Always use {{"action":"open_app","name":"..."}} to open or focus local {OS_NAME} apps (including installed/pinned desktop apps) instead of clicking taskbar icons or opening a website for a desktop app.
+- To open or navigate to a specific website or URL (only when the user asks for a website/URL, NOT a local installed app), use {{"action":"open_url","url":"https://...","browser":"edge"}} directly in one step instead of clicking the address bar.
 - To scroll once ("scroll down" / "scroll up"), emit one {{"action":"scroll",...}} and then emit {{"action":"done",...}} on the next step unless you are searching for something specific further down the page.
 - To move, center, snap, maximize, or minimize a window, ALWAYS use {{"action":"move_window","name":"Edge","position":"center"}} (positions: "center", "left", "right", "maximize", "minimize") instead of dragging.
 - To close an entire application window, use {{"action":"close_window","name":"Notepad"}}.
@@ -253,6 +254,7 @@ class FreefallAgent:
         self._task: Optional[asyncio.Task[None]] = None
         self._speech_task: Optional[asyncio.Task[None]] = None
         self._speech_proc: Optional[asyncio.subprocess.Process] = None
+        self._installed_apps_hint: str = get_installed_apps_hint()
         self._turns: List[Dict[str, Any]] = []
         self._recent_context: List[str] = []
         self._current_goal: str = ""
@@ -488,6 +490,8 @@ class FreefallAgent:
         screen_w, screen_h = get_logical_screen_size()
         is_ultrawide = screen_h > 0 and (screen_w / screen_h) >= 2.2
         sys_prompt = GUIDE_SYSTEM_PROMPT if self.config.mode == "guide" else ACT_SYSTEM_PROMPT
+        if self.config.mode != "guide" and self._installed_apps_hint and not use_fixture:
+            sys_prompt = f"{sys_prompt}\nInstalled local apps on this PC (use open_app, NOT open_url): {self._installed_apps_hint}"
         max_steps = 1 if self.config.mode == "guide" else self.config.max_steps
 
         try:

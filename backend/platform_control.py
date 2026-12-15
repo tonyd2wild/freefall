@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import difflib
 import io
+import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
@@ -409,8 +413,160 @@ def _find_win_window(name: str) -> Optional[Dict[str, Any]]:
     return best[1] if best else None
 
 
+_WIN_APPS_CACHE: Optional[List[Dict[str, str]]] = None
+
+
+def _norm_app_key(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", sanitize_text(text).lower()).strip()
+
+
+def _load_win_installed_apps(force: bool = False) -> List[Dict[str, str]]:
+    """Discover pinned Taskbar/Start Menu .lnk shortcuts and installed Windows StartApps (cached)."""
+    global _WIN_APPS_CACHE
+    if not IS_WIN:
+        return []
+    if _WIN_APPS_CACHE is not None and not force:
+        return _WIN_APPS_CACHE
+
+    entries: List[Dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    # 1. Taskbar pinned + Start Menu .lnk shortcuts (highest priority)
+    appdata = os.environ.get("APPDATA", "")
+    progdata = os.environ.get("PROGRAMDATA", "")
+    shortcut_dirs = [
+        (Path(appdata) / "Microsoft" / "Internet Explorer" / "Quick Launch" / "User Pinned" / "TaskBar", "taskbar"),
+        (Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", "startmenu"),
+        (Path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs", "startmenu"),
+    ]
+    for base_dir, src in shortcut_dirs:
+        if not base_dir.exists():
+            continue
+        try:
+            it = base_dir.iterdir() if src == "taskbar" else base_dir.rglob("*.lnk")
+            for p in it:
+                if p.suffix.lower() != ".lnk":
+                    continue
+                name = p.stem.strip()
+                nl = name.lower()
+                if not name or nl.startswith("uninstall") or "readme" in nl or "help" in nl:
+                    continue
+                key = _norm_app_key(name)
+                if key and key not in seen_keys:
+                    seen_keys.add(key)
+                    entries.append({"name": name, "key": key, "kind": "lnk", "target": str(p), "source": src})
+        except Exception:
+            continue
+
+    # 2. Installed Windows Store / MSIX / StartApps (captures Claude, DeepSeek Harness, etc.)
+    try:
+        ps = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if ps.returncode == 0 and ps.stdout.strip():
+            raw = json.loads(ps.stdout.strip())
+            if isinstance(raw, dict):
+                raw = [raw]
+            if isinstance(raw, list):
+                for item in raw:
+                    if not isinstance(item, dict):
+                        continue
+                    name = sanitize_text(str(item.get("Name") or "")).strip()
+                    app_id = sanitize_text(str(item.get("AppID") or "")).strip()
+                    nl = name.lower()
+                    if not name or not app_id or nl.startswith("uninstall") or "freefall" in nl:
+                        continue
+                    key = _norm_app_key(name)
+                    if key and key not in seen_keys:
+                        seen_keys.add(key)
+                        entries.append({"name": name, "key": key, "kind": "appid", "target": app_id, "source": "startapps"})
+    except Exception:
+        pass
+
+    _WIN_APPS_CACHE = entries
+    return entries
+
+
+def get_installed_apps_hint(max_apps: int = 36) -> str:
+    """Return a concise comma-separated list of pinned/common local Windows apps for the system prompt."""
+    if not IS_WIN:
+        return ""
+    apps = _load_win_installed_apps()
+    if not apps:
+        return ""
+    # Prioritize taskbar pinned apps + notable StartApps
+    preferred: List[str] = []
+    seen: set[str] = set()
+    notable = (
+        "claude", "deepseek", "antigravity", "discord", "obs", "streamlabs",
+        "telegram", "obsidian", "spotify", "slack", "premiere", "blender",
+        "rodecaster", "chrome", "edge", "notepad", "calculator", "terminal",
+    )
+    for e in apps:
+        if e["source"] == "taskbar" and "freefall" not in e["key"] and e["name"] not in seen:
+            preferred.append(e["name"])
+            seen.add(e["name"])
+    for e in apps:
+        if any(k in e["key"] for k in notable) and "freefall" not in e["key"] and "uninstall" not in e["key"] and e["name"] not in seen:
+            preferred.append(e["name"])
+            seen.add(e["name"])
+    if not preferred:
+        return ""
+    return ", ".join(preferred[:max_apps])
+
+
+def _match_installed_win_app(query: str) -> Optional[Dict[str, str]]:
+    """Fuzzy-match a spoken app name (tolerating STT typos like 'deep-seak harness') against installed apps."""
+    qkey = _norm_app_key(query)
+    if not qkey:
+        return None
+    apps = _load_win_installed_apps()
+    if not apps:
+        return None
+
+    # Exact / substring match first
+    best: Optional[Tuple[float, Dict[str, str]]] = None
+    qwords = set(qkey.split())
+    for e in apps:
+        ekey = e["key"]
+        ewords = set(ekey.split())
+        score = 0.0
+        if ekey == qkey:
+            score = 10.0
+        elif qwords and qwords.issubset(ewords):
+            score = 8.0 + (len(qkey) / max(1.0, len(ekey)))
+        elif qkey in ekey:
+            score = 6.0 + (len(qkey) / max(1.0, len(ekey)))
+        elif ekey in qkey and len(ekey) >= 4:
+            score = 5.0 + (len(ekey) / max(1.0, len(qkey)))
+        else:
+            ratio = difflib.SequenceMatcher(None, qkey, ekey).ratio()
+            if ratio >= 0.72:
+                score = ratio * 4.5
+        if score > 0:
+            # Slight tie-break boost for pinned taskbar apps
+            if e["source"] == "taskbar":
+                score += 0.25
+            if best is None or score > best[0]:
+                best = (score, e)
+    return best[1] if best else None
+
+
 def open_app(name: str) -> str:
-    """Launch or focus an application by spoken alias or executable/bundle name."""
+    """Launch or focus an application by spoken alias, taskbar/Start Menu shortcut, or Windows Store AppID."""
     raw = sanitize_text(name).strip()
     if not raw:
         return ""
@@ -419,26 +575,46 @@ def open_app(name: str) -> str:
         subprocess.Popen(["open", "-a", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return resolved
     if IS_WIN:
+        # 1. Focus existing open window first
         existing = _find_win_window(raw)
         if existing is not None:
             _win_force_foreground(existing["hwnd"])
             return existing["app"] or raw
-        resolved = WIN_APP_ALIASES.get(raw.lower(), raw)
-        subprocess.Popen(
-            ["cmd", "/c", "start", "", resolved],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        # Wait briefly for newly spawned Windows/UWP apps (Notepad, Calculator, etc.) to appear
-        deadline = time.perf_counter() + 1.8
+
+        launched_label = raw
+        # 2. Match pinned Taskbar / Start Menu .lnk or installed StartApps (MSIX/Store like Claude, DeepSeek Harness)
+        matched = _match_installed_win_app(raw)
+        if matched is not None:
+            launched_label = matched["name"]
+            if matched["kind"] == "lnk":
+                os.startfile(matched["target"])  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(
+                    ["explorer.exe", f"shell:AppsFolder\\{matched['target']}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        else:
+            # 3. Fallback to known executable/URI alias or raw name
+            resolved = WIN_APP_ALIASES.get(raw.lower(), raw)
+            launched_label = resolved
+            subprocess.Popen(
+                ["cmd", "/c", "start", "", resolved],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+        # Wait briefly for newly spawned Windows/MSIX/Electron apps to appear
+        deadline = time.perf_counter() + 2.2
         while time.perf_counter() < deadline:
             time.sleep(0.15)
-            spawned = _find_win_window(raw)
+            spawned = _find_win_window(launched_label) or _find_win_window(raw)
             if spawned is not None:
                 _win_force_foreground(spawned["hwnd"])
                 break
-        return resolved
+        return launched_label
     return raw
 
 
