@@ -229,6 +229,112 @@ def open_app(name: str) -> str:
     return raw
 
 
+def move_window_win(name: str, position: str = "center") -> bool:
+    """Find a visible top-level Windows window by title or exe alias and reposition/focus it."""
+    if not IS_WIN:
+        return False
+    query = sanitize_text(name).strip().lower()
+    pos = sanitize_text(position).strip().lower() or "center"
+    if not query:
+        return False
+
+    alias_proc = WIN_APP_ALIASES.get(query, query).rstrip(":")
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    matches: List[Tuple[int, int, str]] = []  # (score, hwnd, title)
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _enum_cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value
+        tl = title.lower()
+        if "freefall" in tl:
+            return True
+
+        proc_name = ""
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            hproc = kernel32.OpenProcess(0x0400 | 0x0010, False, pid.value)  # QUERY_INFO | VM_READ
+            if hproc:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(260)
+                    if psapi.GetModuleBaseNameW(hproc, None, pbuf, 260) > 0:
+                        proc_name = os.path.splitext(pbuf.value)[0].lower()
+                finally:
+                    kernel32.CloseHandle(hproc)
+
+        score = 0
+        if proc_name and (proc_name == alias_proc or proc_name == query):
+            score += 4
+        elif proc_name and (alias_proc in proc_name or query in proc_name):
+            score += 2
+        if query in tl:
+            score += 3
+        elif alias_proc and alias_proc in tl:
+            score += 2
+        if score > 0:
+            matches.append((score, hwnd, title))
+        return True
+
+    user32.EnumWindows(_enum_cb, 0)
+    if not matches:
+        return False
+
+    matches.sort(key=lambda item: item[0], reverse=True)
+    hwnd = matches[0][1]
+
+    if pos == "minimize":
+        user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        return True
+    if pos == "maximize":
+        user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
+        user32.SetForegroundWindow(hwnd)
+        return True
+
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    wa = _RECT()
+    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)  # SPI_GETWORKAREA
+    wa_w = max(800, wa.right - wa.left)
+    wa_h = max(600, wa.bottom - wa.top)
+
+    wr = _RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(wr))
+    cur_w = max(640, min(wa_w, wr.right - wr.left))
+    cur_h = max(480, min(wa_h, wr.bottom - wr.top))
+
+    is_ultrawide = (wa_w / float(wa_h)) >= 2.2
+    if pos in ("left", "left_half"):
+        new_w = int(wa_w * (0.34 if is_ultrawide else 0.5))
+        new_h = wa_h
+        new_x, new_y = wa.left, wa.top
+    elif pos in ("right", "right_half"):
+        new_w = int(wa_w * (0.34 if is_ultrawide else 0.5))
+        new_h = wa_h
+        new_x, new_y = wa.right - new_w, wa.top
+    else:  # center / middle
+        # On ultrawide, keep comfortable width (~38%-45% of screen if current window is too narrow or huge)
+        new_w = cur_w if (not is_ultrawide or 0.25 * wa_w <= cur_w <= 0.65 * wa_w) else int(wa_w * 0.42)
+        new_h = cur_h if cur_h >= 0.6 * wa_h else int(wa_h * 0.88)
+        new_x = wa.left + (wa_w - new_w) // 2
+        new_y = wa.top + (wa_h - new_h) // 2
+
+    user32.SetWindowPos(hwnd, 0, new_x, new_y, new_w, new_h, 0x0040)  # SWP_SHOWWINDOW
+    user32.SetForegroundWindow(hwnd)
+    return True
+
+
 def draw_vlm_aids(
     img: Image.Image,
     last_click: Optional[Tuple[float, float]] = None,
@@ -588,6 +694,8 @@ def execute_action(act: Dict[str, Any], screen_w: float, screen_h: float) -> Opt
         _hotkey(list(act.get("keys") or []))
     elif kind == "open_app":
         open_app(str(act.get("name", "")))
+    elif kind == "move_window":
+        move_window_win(str(act.get("name", "")), str(act.get("position", "center")))
     elif kind == "scroll":
         px, py = norm_to_logical(float(act.get("x", 500)), float(act.get("y", 500)), screen_w, screen_h)
         dy = int(act.get("dy", -5))

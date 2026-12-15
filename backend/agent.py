@@ -34,6 +34,7 @@ Coordinate guide: the screenshot has 0..1000 ruler ticks along the top (x) and l
 Output ONLY a single-line JSON object using normalized [0..1000] coordinates where (0,0) is top-left and (1000,1000) is bottom-right.
 Allowed actions:
 - {{"action":"open_app","name":"{APP_EXAMPLE}"}}
+- {{"action":"move_window","name":"Edge","position":"center"}}
 - {{"action":"click","x":500,"y":300}}
 - {{"action":"double_click","x":500,"y":300}}
 - {{"action":"right_click","x":500,"y":300}}
@@ -48,7 +49,7 @@ Allowed actions:
 Tips:
 - Always use {{"action":"open_app","name":"..."}} to open or switch {OS_NAME} apps instead of hunting in the {DOCK_NAME}.
 - For web navigation in a browser: once the browser is focused (click inside it if needed), prefer keyboard shortcuts over tiny toolbar icons — use {{"action":"hotkey","keys":["{MOD_KEY}","t"]}} for a new tab or {{"action":"hotkey","keys":["{MOD_KEY}","l"]}} for the address bar, then {{"action":"type","text":"https://youtube.com\\n"}}.
-- To move a window, use {{"action":"drag","x":...,"y":...,"to_x":...,"to_y":...}} grabbing an empty spot on its top title bar (avoid tabs and close buttons).
+- To move, center, snap, or maximize a window on Windows, ALWAYS prefer {{"action":"move_window","name":"Edge","position":"center"}} (positions: "center", "left", "right", "maximize", "minimize") instead of dragging! Only use drag for sliders/files/non-window items (or macOS windows by grabbing their very top title bar).
 - In hands-free mode, if the transcript is casual background chatter or not a computer request, emit {{"action":"ignore"}}.
 - To type and submit, end text with "\\n" ({{"action":"type","text":"Calculator\\n"}}) or follow with {{"action":"hotkey","keys":["enter"]}}.
 - As soon as the goal is visibly achieved, immediately emit {{"action":"done",...}} instead of repeating actions.
@@ -109,7 +110,8 @@ ACTION_ALIASES: Dict[str, str] = {
     "launch": "open_app",
     "launch_app": "open_app",
     "drag_and_drop": "drag",
-    "move_window": "drag",
+    "snap_window": "move_window",
+    "center_window": "move_window",
 }
 
 
@@ -540,6 +542,20 @@ class FreefallAgent:
                     self._recent_context = (self._recent_context + [f"{goal} -> opened {app_name}"])[-2:]
                     last_click_norm = None
                     same_click_streak = 0
+                elif kind == "move_window":
+                    win_name = str(act.get("name") or "").strip()
+                    win_pos = str(act.get("position") or "center").strip()
+                    await self.emit({
+                        "type": "overlay",
+                        "kind": "pulse",
+                        "label": f"Moving {win_name} -> {win_pos}",
+                        "active": self.config.mode == "act",
+                    })
+                    await self.emit({"type": "state", "state": "acting", "label": f"Moving {win_name}", "step": step, "goal": goal})
+                    await self.emit({"type": "log", "level": "info", "message": f"Moving {win_name} ({win_pos})…"})
+                    self._recent_context = (self._recent_context + [f"{goal} -> moved {win_name} to {win_pos}"])[-2:]
+                    last_click_norm = None
+                    same_click_streak = 0
                 elif "x" in act and "y" in act:
                     nx, ny = float(act["x"]), float(act["y"])
                     await self.emit({
@@ -550,15 +566,15 @@ class FreefallAgent:
                         "label": act.get("label") or kind,
                         "active": self.config.mode == "act",
                     })
-                    if kind in ("click", "double_click", "right_click"):
-                        if last_click_norm is not None and abs(nx - last_click_norm[0]) < 15.0 and abs(ny - last_click_norm[1]) < 15.0:
+                    if kind in ("click", "double_click", "right_click", "drag"):
+                        if last_click_norm is not None and abs(nx - last_click_norm[0]) < 18.0 and abs(ny - last_click_norm[1]) < 18.0:
                             same_click_streak += 1
                             if same_click_streak >= 2:
-                                await self.emit({"type": "log", "level": "warn", "message": "Stopped after 3 identical clicks."})
+                                await self.emit({"type": "log", "level": "warn", "message": f"Stopped after 3 identical {kind}s."})
                                 break
                             repeat_hint = (
-                                f" Note: your previous click at ({int(round(last_click_norm[0]))}, {int(round(last_click_norm[1]))}) "
-                                "did not work—check the red crosshair showing where it landed and adjust coordinates or use a different action."
+                                f" Note: your previous {kind} at ({int(round(last_click_norm[0]))}, {int(round(last_click_norm[1]))}) "
+                                "did not work—check the red crosshair showing where it landed and adjust coordinates or use a different action (like move_window or hotkey)."
                             )
                         else:
                             same_click_streak = 0
@@ -589,7 +605,7 @@ class FreefallAgent:
                         break
 
                 if self.config.mode == "act" and not use_fixture:
-                    if kind != "open_app":
+                    if kind not in ("open_app", "move_window"):
                         await self.emit({"type": "state", "state": "acting", "label": "Working", "step": step, "goal": goal})
                     new_pos = await asyncio.to_thread(execute_action, act, screen_w, screen_h)
                     if new_pos is not None:
