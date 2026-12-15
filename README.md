@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="app/assets/icon.png" width="112" alt="Freefall icon" />
+</p>
+
 # Freefall
 
 **Freefall** is an open-source, real-time, hands-free voice-controlled desktop agent for **macOS** and **Windows**, built with Electron + FastAPI + local Speech-to-Text + OpenAI-compatible vision models (vLLM, Ollama, LM Studio, or any remote GPU box).

@@ -9,6 +9,7 @@ const BACKEND_PORT = 8765;
 const IS_MAC = process.platform === "darwin";
 const IS_WIN = process.platform === "win32";
 const PROJECT_ROOT = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..");
+const ICON_PATH = path.join(__dirname, "assets", IS_WIN ? "icon.ico" : "icon.png");
 const HUD_INIT_W = 310;
 const HUD_INIT_H = 64;
 
@@ -151,6 +152,7 @@ function createHudWindow() {
     resizable: false,
     hasShadow: false,
     skipTaskbar: false,
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -228,6 +230,9 @@ ipcMain.handle("set-hud-passthrough", (_ev, ignore) => {
 });
 
 app.whenReady().then(async () => {
+  if (IS_MAC && app.dock && fs.existsSync(ICON_PATH)) {
+    app.dock.setIcon(ICON_PATH);
+  }
   await ensureBackendRunning();
   createOverlayWindow();
   createHudWindow();
