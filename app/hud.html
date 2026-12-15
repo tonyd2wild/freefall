@@ -107,6 +107,38 @@
       font-weight: 500;
       outline: none;
       cursor: pointer;
+      max-width: 220px;
+      text-overflow: ellipsis;
+    }
+    .mic-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .mic-row .chip {
+      flex: 1;
+      min-width: 0;
+    }
+    .mic-row select {
+      flex: 1;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .mic-meter {
+      width: 56px;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .mic-meter-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--emerald), var(--cyan));
+      transition: width 0.06s linear;
     }
     select option { background: #141824; color: #fff; }
     .mode-seg {
@@ -395,6 +427,17 @@
           <button class="mode-btn active" data-mode="act">Act</button>
           <button class="mode-btn" data-mode="guide">Guide</button>
           <button class="mode-btn" data-mode="dry-run">Dry</button>
+        </div>
+      </div>
+
+      <div class="row mic-row">
+        <label class="chip">Mic
+          <select id="micSelect">
+            <option value="">System Default</option>
+          </select>
+        </label>
+        <div class="mic-meter" title="Live Mic Level">
+          <div id="micMeterFill" class="mic-meter-fill"></div>
         </div>
       </div>
 

@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 LOCAL_CONFIG_PATH = ROOT_DIR / "freefall.config.json"
+USER_CONFIG_PATH = Path.home() / ".freefall" / "freefall.config.json"
 EXAMPLE_CONFIG_PATH = ROOT_DIR / "freefall.config.example.json"
 
 DEFAULT_PRESETS: List[Dict[str, str]] = [
@@ -25,7 +26,7 @@ DEFAULT_PRESETS: List[Dict[str, str]] = [
 def load_config() -> Dict[str, Any]:
     """Load presets and runtime defaults from local config, example config, and env vars."""
     data: Dict[str, Any] = {}
-    for candidate in (LOCAL_CONFIG_PATH, EXAMPLE_CONFIG_PATH):
+    for candidate in (LOCAL_CONFIG_PATH, USER_CONFIG_PATH, EXAMPLE_CONFIG_PATH):
         if candidate.exists():
             try:
                 parsed = json.loads(candidate.read_text(encoding="utf-8"))

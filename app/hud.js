@@ -13,6 +13,8 @@ const stopBtn = document.getElementById("stopBtn");
 const telemBadge = document.getElementById("telemBadge");
 const logBox = document.getElementById("logBox");
 const modelSelect = document.getElementById("modelSelect");
+const micSelect = document.getElementById("micSelect");
+const micMeterFill = document.getElementById("micMeterFill");
 const widthSelect = document.getElementById("widthSelect");
 const vadToggle = document.getElementById("vadToggle");
 const voiceReplyToggle = document.getElementById("voiceReplyToggle");
@@ -33,6 +35,8 @@ let lastEscAt = 0;
 
 // Audio / VAD state
 let micActive = false;
+let selectedMicId = localStorage.getItem("freefall_mic_device_id") || "";
+let currentPlatform = navigator.userAgent.includes("Windows") ? "win32" : "darwin";
 let audioCtx = null;
 let micStream = null;
 let processorNode = null;
@@ -87,7 +91,7 @@ function updateHudLayout() {
 
   if (window.skydiveAPI) {
     if (popoverOpen) {
-      window.skydiveAPI.setHudSize(374, 384);
+      window.skydiveAPI.setHudSize(374, 422);
     } else if (showCompact) {
       window.skydiveAPI.setHudSize(212, 64);
     } else {
@@ -257,7 +261,10 @@ moreBtn.addEventListener("click", () => {
   popoverOpen = !popoverOpen;
   popover.classList.toggle("open", popoverOpen);
   moreBtn.classList.toggle("open", popoverOpen);
-  if (popoverOpen) refreshPermissions();
+  if (popoverOpen) {
+    refreshPermissions();
+    refreshMicList();
+  }
   updateHudLayout();
 });
 
@@ -278,6 +285,43 @@ modelSelect.addEventListener("change", () => {
   });
   appendLog(`Switched model -> ${preset.label}`);
 });
+
+micSelect.addEventListener("change", async () => {
+  selectedMicId = micSelect.value;
+  localStorage.setItem("freefall_mic_device_id", selectedMicId);
+  const label = micSelect.options[micSelect.selectedIndex]?.textContent || "System Default";
+  appendLog(`Selected mic -> ${label}`);
+  if (micActive) {
+    stopMic();
+    await startMic();
+  }
+});
+
+async function refreshMicList() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const inputs = devices.filter((d) => d.kind === "audioinput");
+    const prev = selectedMicId;
+    micSelect.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "System Default";
+    micSelect.appendChild(defOpt);
+    let foundPrev = prev === "";
+    for (const d of inputs) {
+      if (d.deviceId === "default" || d.deviceId === "communications") continue;
+      const opt = document.createElement("option");
+      opt.value = d.deviceId;
+      opt.textContent = d.label || `Microphone (${d.deviceId.slice(0, 6)})`;
+      micSelect.appendChild(opt);
+      if (d.deviceId === prev) foundPrev = true;
+    }
+    micSelect.value = foundPrev ? prev : "";
+  } catch (err) {
+    appendLog(`Mic list error: ${err.message}`, "warn");
+  }
+}
 
 widthSelect.addEventListener("change", () => {
   sendJson({ type: "config", config: { width: Number(widthSelect.value) } });
@@ -377,11 +421,31 @@ function flushRecordedSpeech(minDurationMs = 220) {
 
 async function startMic() {
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    const isWin = currentPlatform === "win32";
+    const audioOpts = {
+      echoCancellation: !isWin,
+      noiseSuppression: !isWin,
+      autoGainControl: !isWin,
+    };
+    if (selectedMicId) {
+      audioOpts.deviceId = { exact: selectedMicId };
+    }
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: audioOpts });
+    } catch (firstErr) {
+      if (selectedMicId) {
+        appendLog(`Selected mic unavailable (${firstErr.message}); falling back to default.`, "warn");
+        selectedMicId = "";
+        localStorage.removeItem("freefall_mic_device_id");
+      }
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
     audioCtx = new AudioContext();
+    if (audioCtx.state === "suspended") {
+      await audioCtx.resume();
+    }
     inputSampleRate = audioCtx.sampleRate;
+    noiseFloor = 0.004;
     const source = audioCtx.createMediaStreamSource(micStream);
     processorNode = audioCtx.createScriptProcessor(2048, 1, 1);
 
@@ -390,6 +454,10 @@ async function startMic() {
       let sum = 0;
       for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
       currentRms = Math.sqrt(sum / input.length);
+      if (micMeterFill) {
+        const pct = Math.min(100, Math.round(currentRms * 600));
+        micMeterFill.style.width = `${pct}%`;
+      }
 
       const copy = new Float32Array(input);
       const now = performance.now();
@@ -409,7 +477,7 @@ async function startMic() {
         return;
       }
 
-      const speechThresh = Math.max(0.012, noiseFloor * 3.0);
+      const speechThresh = Math.max(0.006, noiseFloor * 2.8);
       if (currentRms >= speechThresh) {
         if (!isSpeaking) {
           isSpeaking = true;
@@ -449,7 +517,12 @@ async function startMic() {
     micActive = true;
     micBtn.classList.add("active");
     telemBadge.textContent = "Listening";
+    const activeTrack = micStream.getAudioTracks()[0];
+    if (activeTrack) {
+      appendLog(`Mic active: ${activeTrack.label || "Default"} (${inputSampleRate}Hz)`);
+    }
     refreshPermissions();
+    refreshMicList();
   } catch (err) {
     appendLog(`Mic error: ${err.message}`, "err");
     micActive = false;
@@ -464,6 +537,7 @@ function stopMic() {
   micActive = false;
   isSpeaking = false;
   currentRms = 0;
+  if (micMeterFill) micMeterFill.style.width = "0%";
   recordedChunks = [];
   preRollChunks = [];
   micBtn.classList.remove("active");
@@ -499,5 +573,9 @@ if (window.skydiveAPI) {
 }
 
 connectWS();
+refreshMicList();
 updateHudLayout();
 setInterval(refreshPermissions, 4000);
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener("devicechange", refreshMicList);
+}

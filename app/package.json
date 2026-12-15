@@ -17,8 +17,16 @@
         "to": "backend"
       },
       {
+        "from": "../ui_fixture.py",
+        "to": "ui_fixture.py"
+      },
+      {
         "from": "../pyproject.toml",
         "to": "pyproject.toml"
+      },
+      {
+        "from": "../uv.lock",
+        "to": "uv.lock"
       },
       {
         "from": "../freefall.config.example.json",

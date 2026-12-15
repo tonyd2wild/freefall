@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, screen, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, globalShortcut, ipcMain, screen, session, shell, systemPreferences } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const http = require("http");
@@ -12,6 +12,11 @@ const PROJECT_ROOT = app.isPackaged ? process.resourcesPath : path.resolve(__dir
 const ICON_PATH = path.join(__dirname, "assets", IS_WIN ? "icon.ico" : "icon.png");
 const HUD_INIT_W = 310;
 const HUD_INIT_H = 64;
+
+app.setName("Freefall");
+if (IS_WIN) {
+  app.setAppUserModelId("com.freefall.app");
+}
 
 let hudWindow = null;
 let overlayWindow = null;
@@ -111,14 +116,21 @@ function createOverlayWindow() {
     x,
     y,
     width,
-    height,
+    height: IS_WIN ? Math.max(1, height - 1) : height,
     transparent: true,
+    backgroundColor: "#00000000",
     frame: false,
+    thickFrame: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
     alwaysOnTop: true,
     focusable: false,
     hasShadow: false,
     skipTaskbar: true,
-    enableLargerThanScreen: true,
+    enableLargerThanScreen: !IS_WIN,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -126,6 +138,10 @@ function createOverlayWindow() {
     },
   });
 
+  if (IS_WIN) {
+    overlayWindow.setMenu(null);
+    overlayWindow.setMenuBarVisibility(false);
+  }
   if (IS_MAC) {
     overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnAllFullScreens: true });
   }
@@ -147,12 +163,15 @@ function createHudWindow() {
     width: HUD_INIT_W,
     height: HUD_INIT_H,
     transparent: true,
+    backgroundColor: "#00000000",
     frame: false,
+    thickFrame: false,
     alwaysOnTop: true,
     resizable: false,
     hasShadow: false,
     skipTaskbar: false,
     icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    title: "Freefall",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -230,6 +249,13 @@ ipcMain.handle("set-hud-passthrough", (_ev, ignore) => {
 });
 
 app.whenReady().then(async () => {
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+    if (permission === "media" || permission === "audioCapture") return true;
+    return true;
+  });
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(permission === "media" || permission === "audioCapture" || true);
+  });
   if (IS_MAC && app.dock && fs.existsSync(ICON_PATH)) {
     app.dock.setIcon(ICON_PATH);
   }
@@ -237,11 +263,14 @@ app.whenReady().then(async () => {
   createOverlayWindow();
   createHudWindow();
 
-  globalShortcut.register("Alt+Space", () => {
+  const okMic = globalShortcut.register("Alt+Space", () => {
     if (hudWindow && !hudWindow.isDestroyed()) {
       hudWindow.webContents.send("shortcut-toggle-mic");
     }
   });
+  if (!okMic) {
+    console.warn("[main] Failed to register global shortcut Alt+Space");
+  }
 
   globalShortcut.register("CommandOrControl+Shift+.", () => {
     if (hudWindow && !hudWindow.isDestroyed()) {
