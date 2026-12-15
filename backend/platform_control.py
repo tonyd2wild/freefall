@@ -25,7 +25,11 @@ if IS_MAC:
 
 if IS_WIN:
     try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)  # PER_MONITOR_AWARE_V2
+        _set_dpi_ctx = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        _set_dpi_ctx.argtypes = [ctypes.c_void_p]
+        _set_dpi_ctx.restype = ctypes.c_bool
+        if not _set_dpi_ctx(ctypes.c_void_p(-4)):  # PER_MONITOR_AWARE_V2
+            ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()
@@ -239,7 +243,7 @@ def draw_vlm_aids(
     font = _get_ruler_font()
 
     if draw_ruler:
-        top_y = int(round(h * 0.032))
+        top_y = 2
         for val in range(50, 1000, 50):
             px = int(round(val * w / 1000.0))
             py = int(round(val * h / 1000.0))
@@ -249,7 +253,7 @@ def draw_vlm_aids(
             draw.line([(0, py), (tick_len, py)], fill=(56, 189, 248), width=1)
             if major:
                 label = str(val)
-                draw.rectangle([px - 13, top_y, px + 13, top_y + 13], fill=(10, 14, 22))
+                draw.rectangle([px - 13, top_y, px + 13, top_y + 12], fill=(10, 14, 22))
                 draw.text((px - 11, top_y), label, fill=(125, 211, 252), font=font)
                 draw.rectangle([9, py - 7, 34, py + 7], fill=(10, 14, 22))
                 draw.text((11, py - 6), label, fill=(125, 211, 252), font=font)

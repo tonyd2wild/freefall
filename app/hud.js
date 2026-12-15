@@ -18,6 +18,7 @@ const micMeterFill = document.getElementById("micMeterFill");
 const widthSelect = document.getElementById("widthSelect");
 const vadToggle = document.getElementById("vadToggle");
 const voiceReplyToggle = document.getElementById("voiceReplyToggle");
+const streamVisibleToggle = document.getElementById("streamVisibleToggle");
 const permMic = document.getElementById("permMic");
 const permScreen = document.getElementById("permScreen");
 const permAccess = document.getElementById("permAccess");
@@ -91,7 +92,7 @@ function updateHudLayout() {
 
   if (window.skydiveAPI) {
     if (popoverOpen) {
-      window.skydiveAPI.setHudSize(374, 422);
+      window.skydiveAPI.setHudSize(374, 452);
     } else if (showCompact) {
       window.skydiveAPI.setHudSize(212, 64);
     } else {
@@ -330,6 +331,24 @@ widthSelect.addEventListener("change", () => {
 voiceReplyToggle.addEventListener("change", () => {
   sendJson({ type: "config", config: { voice_reply: voiceReplyToggle.checked } });
 });
+
+function applyStreamVisibility(visible, logChange = false) {
+  const show = Boolean(visible);
+  if (streamVisibleToggle) streamVisibleToggle.checked = show;
+  localStorage.setItem("freefall_stream_visible", show ? "true" : "false");
+  if (window.skydiveAPI && window.skydiveAPI.setStreamVisible) {
+    window.skydiveAPI.setStreamVisible(show);
+  }
+  if (logChange) {
+    appendLog(show ? "Stream capture visibility: ON (visible to OBS/Streamlabs)" : "Stream capture visibility: OFF (hidden from capture)");
+  }
+}
+
+if (streamVisibleToggle) {
+  streamVisibleToggle.addEventListener("change", () => {
+    applyStreamVisibility(streamVisibleToggle.checked, true);
+  });
+}
 
 async function refreshPermissions() {
   if (!window.skydiveAPI) return;
@@ -574,6 +593,7 @@ if (window.skydiveAPI) {
 
 connectWS();
 refreshMicList();
+applyStreamVisibility(localStorage.getItem("freefall_stream_visible") === "true", false);
 updateHudLayout();
 setInterval(refreshPermissions, 4000);
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {

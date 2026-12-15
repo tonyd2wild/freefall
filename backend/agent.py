@@ -24,6 +24,7 @@ from backend.platform_control import (
 
 OS_NAME = "Windows" if sys.platform == "win32" else "macOS"
 HOTKEY_EXAMPLE = '["win"]' if sys.platform == "win32" else '["cmd","space"]'
+MOD_KEY = "ctrl" if sys.platform == "win32" else "cmd"
 APP_EXAMPLE = "Notepad" if sys.platform == "win32" else "Messages"
 DOCK_NAME = "Taskbar" if sys.platform == "win32" else "Dock"
 
@@ -45,6 +46,7 @@ Allowed actions:
 - {{"action":"done","reason":"completed","say":"brief confirmation"}}
 Tips:
 - Always use {{"action":"open_app","name":"..."}} to open or switch {OS_NAME} apps instead of hunting in the {DOCK_NAME}.
+- For web navigation in a browser: once the browser is focused (click inside it if needed), prefer keyboard shortcuts over tiny toolbar icons — use {{"action":"hotkey","keys":["{MOD_KEY}","t"]}} for a new tab or {{"action":"hotkey","keys":["{MOD_KEY}","l"]}} for the address bar, then {{"action":"type","text":"https://youtube.com\\n"}}.
 - In hands-free mode, if the transcript is casual background chatter or not a computer request, emit {{"action":"ignore"}}.
 - To type and submit, end text with "\\n" ({{"action":"type","text":"Calculator\\n"}}) or follow with {{"action":"hotkey","keys":["enter"]}}.
 - As soon as the goal is visibly achieved, immediately emit {{"action":"done",...}} instead of repeating actions.
@@ -60,13 +62,24 @@ Output ONLY valid single-line JSON. No markdown, no extra text."""
 EmitFn = Callable[[Dict[str, Any]], Awaitable[None]]
 
 
+def _default_capture_width() -> int:
+    """Choose a sharp default capture width (2560px on ultrawide displays so vertical text stays ~720p)."""
+    try:
+        sw, sh = get_logical_screen_size()
+        if sh > 0 and (sw / sh) >= 2.2:
+            return 2560
+    except Exception:
+        pass
+    return 1280
+
+
 @dataclass
 class AgentConfig:
     url: str = "http://localhost:8000/v1"
     model: str = "qwen4-35b-a3b"
     api_key: str = ""
     mode: str = "act"  # act | guide | dry-run
-    width: int = 1280
+    width: int = field(default_factory=_default_capture_width)
     quality: int = 85
     max_frames: int = 2
     max_steps: int = 15
@@ -267,7 +280,7 @@ class FreefallAgent:
         if "mode" in patch and patch["mode"] in ("act", "guide", "dry-run"):
             self.config.mode = patch["mode"]
         if "width" in patch:
-            self.config.width = max(480, min(1920, int(patch["width"])))
+            self.config.width = max(480, min(2880, int(patch["width"])))
         if "quality" in patch:
             self.config.quality = max(40, min(95, int(patch["quality"])))
         if "max_frames" in patch:

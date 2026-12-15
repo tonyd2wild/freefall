@@ -250,6 +250,17 @@ ipcMain.handle("set-hud-passthrough", (_ev, ignore) => {
   hudWindow.setIgnoreMouseEvents(Boolean(ignore));
 });
 
+ipcMain.handle("set-stream-visible", (_ev, visible) => {
+  const protect = !Boolean(visible);
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    hudWindow.setContentProtection(protect);
+  }
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.setContentProtection(protect);
+  }
+  return { visible: Boolean(visible) };
+});
+
 app.whenReady().then(async () => {
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
     if (permission === "media" || permission === "audioCapture") return true;
