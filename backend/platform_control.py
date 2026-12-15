@@ -411,6 +411,55 @@ def _mouse_click(x: float, y: float, screen_w: float, screen_h: float, button: s
             time.sleep(0.025)
 
 
+def _mouse_drag(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    screen_w: float,
+    screen_h: float,
+    steps: int = 16,
+) -> None:
+    """Smoothly press, drag, and release the left mouse button from (x1, y1) to (x2, y2)."""
+    if IS_MAC:
+        btn = Quartz.kCGMouseButtonLeft
+        move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (x1, y1), btn)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+        time.sleep(0.02)
+        down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (x1, y1), btn)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        time.sleep(0.03)
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            cx = x1 + (x2 - x1) * t
+            cy = y1 + (y2 - y1) * t
+            drag = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (cx, cy), btn)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, drag)
+            time.sleep(0.012)
+        up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (x2, y2), btn)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        time.sleep(0.02)
+        return
+
+    if IS_WIN:
+        ax1, ay1 = _win_abs_coords(x1, y1, screen_w, screen_h)
+        move_flags = 0x0001 | 0x8000  # MOVE | ABSOLUTE
+        _win_send_inputs([_INPUT(type=0, union=_INPUT_UNION(mi=_MOUSEINPUT(dx=ax1, dy=ay1, dwFlags=move_flags)))])
+        time.sleep(0.02)
+        _win_send_inputs([_INPUT(type=0, union=_INPUT_UNION(mi=_MOUSEINPUT(dx=ax1, dy=ay1, dwFlags=0x0002 | 0x8000)))])
+        time.sleep(0.03)
+        for i in range(1, steps + 1):
+            t = i / float(steps)
+            cx = x1 + (x2 - x1) * t
+            cy = y1 + (y2 - y1) * t
+            ax, ay = _win_abs_coords(cx, cy, screen_w, screen_h)
+            _win_send_inputs([_INPUT(type=0, union=_INPUT_UNION(mi=_MOUSEINPUT(dx=ax, dy=ay, dwFlags=move_flags)))])
+            time.sleep(0.012)
+        ax2, ay2 = _win_abs_coords(x2, y2, screen_w, screen_h)
+        _win_send_inputs([_INPUT(type=0, union=_INPUT_UNION(mi=_MOUSEINPUT(dx=ax2, dy=ay2, dwFlags=0x0004 | 0x8000)))])
+        time.sleep(0.02)
+
+
 def _press_return() -> None:
     if IS_MAC:
         ev_down = Quartz.CGEventCreateKeyboardEvent(None, 36, True)
@@ -528,6 +577,11 @@ def execute_action(act: Dict[str, Any], screen_w: float, screen_h: float) -> Opt
         else:
             _mouse_click(px, py, screen_w, screen_h, button="right", clicks=1)
         return (px, py)
+    elif kind == "drag":
+        px1, py1 = norm_to_logical(float(act["x"]), float(act["y"]), screen_w, screen_h)
+        px2, py2 = norm_to_logical(float(act["to_x"]), float(act["to_y"]), screen_w, screen_h)
+        _mouse_drag(px1, py1, px2, py2, screen_w, screen_h)
+        return (px2, py2)
     elif kind == "type":
         _type_text(str(act.get("text", "")))
     elif kind == "hotkey":

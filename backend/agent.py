@@ -37,6 +37,7 @@ Allowed actions:
 - {{"action":"click","x":500,"y":300}}
 - {{"action":"double_click","x":500,"y":300}}
 - {{"action":"right_click","x":500,"y":300}}
+- {{"action":"drag","x":800,"y":18,"to_x":500,"to_y":18}}
 - {{"action":"type","text":"hello"}}
 - {{"action":"hotkey","keys":{HOTKEY_EXAMPLE}}}
 - {{"action":"scroll","x":500,"y":500,"dy":-5}}
@@ -47,6 +48,7 @@ Allowed actions:
 Tips:
 - Always use {{"action":"open_app","name":"..."}} to open or switch {OS_NAME} apps instead of hunting in the {DOCK_NAME}.
 - For web navigation in a browser: once the browser is focused (click inside it if needed), prefer keyboard shortcuts over tiny toolbar icons — use {{"action":"hotkey","keys":["{MOD_KEY}","t"]}} for a new tab or {{"action":"hotkey","keys":["{MOD_KEY}","l"]}} for the address bar, then {{"action":"type","text":"https://youtube.com\\n"}}.
+- To move a window, use {{"action":"drag","x":...,"y":...,"to_x":...,"to_y":...}} grabbing an empty spot on its top title bar (avoid tabs and close buttons).
 - In hands-free mode, if the transcript is casual background chatter or not a computer request, emit {{"action":"ignore"}}.
 - To type and submit, end text with "\\n" ({{"action":"type","text":"Calculator\\n"}}) or follow with {{"action":"hotkey","keys":["enter"]}}.
 - As soon as the goal is visibly achieved, immediately emit {{"action":"done",...}} instead of repeating actions.
@@ -106,7 +108,21 @@ ACTION_ALIASES: Dict[str, str] = {
     "open": "open_app",
     "launch": "open_app",
     "launch_app": "open_app",
+    "drag_and_drop": "drag",
+    "move_window": "drag",
 }
+
+
+def _norm_coord_pair(rx: Any, ry: Any) -> Optional[Tuple[float, float]]:
+    try:
+        nx = float(rx)
+        ny = float(ry)
+        if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0 and (nx > 0.0 or ny > 0.0):
+            nx *= 1000.0
+            ny *= 1000.0
+        return round(nx, 1), round(ny, 1)
+    except Exception:
+        return None
 
 
 def _normalize_action(obj: Dict[str, Any]) -> Dict[str, Any]:
@@ -121,17 +137,28 @@ def _normalize_action(obj: Dict[str, Any]) -> Dict[str, Any]:
             raw_keys = [k.strip() for k in raw_keys[0].split("+") if k.strip()]
         obj["keys"] = [str(k).strip() for k in raw_keys]
 
+    if obj["action"] == "drag":
+        if ("x" not in obj or "y" not in obj) and isinstance(obj.get("from"), dict):
+            obj["x"], obj["y"] = obj["from"].get("x"), obj["from"].get("y")
+        if "to_x" not in obj or "to_y" not in obj:
+            to_val = obj.get("to")
+            if isinstance(to_val, dict):
+                obj["to_x"], obj["to_y"] = to_val.get("x"), to_val.get("y")
+            elif isinstance(to_val, (list, tuple)) and len(to_val) == 2:
+                obj["to_x"], obj["to_y"] = to_val[0], to_val[1]
+            elif "x2" in obj and "y2" in obj:
+                obj["to_x"], obj["to_y"] = obj["x2"], obj["y2"]
+            elif "end_x" in obj and "end_y" in obj:
+                obj["to_x"], obj["to_y"] = obj["end_x"], obj["end_y"]
+        if "to_x" in obj and "to_y" in obj:
+            pair = _norm_coord_pair(obj["to_x"], obj["to_y"])
+            if pair is not None:
+                obj["to_x"], obj["to_y"] = pair
+
     if "x" in obj and "y" in obj:
-        try:
-            nx = float(obj["x"])
-            ny = float(obj["y"])
-            if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0 and (nx > 0.0 or ny > 0.0):
-                nx *= 1000.0
-                ny *= 1000.0
-            obj["x"] = round(nx, 1)
-            obj["y"] = round(ny, 1)
-        except Exception:
-            pass
+        pair = _norm_coord_pair(obj["x"], obj["y"])
+        if pair is not None:
+            obj["x"], obj["y"] = pair
 
     if "text" in obj and isinstance(obj["text"], str):
         obj["text"] = sanitize_text(obj["text"])
@@ -470,6 +497,18 @@ class FreefallAgent:
                 if kind == "ignore":
                     await self.emit({"type": "log", "level": "info", "message": "Ignored non-command chatter."})
                     break
+
+                if kind == "drag":
+                    has_coords = all(
+                        isinstance(act.get(k), (int, float))
+                        for k in ("x", "y", "to_x", "to_y")
+                    )
+                    if not has_coords:
+                        repeat_hint = (
+                            ' Invalid drag format: provide numeric 0..1000 coordinates x, y, to_x, to_y, '
+                            'e.g. {"action":"drag","x":800,"y":18,"to_x":500,"to_y":18}.'
+                        )
+                        continue
 
                 if kind == "type":
                     norm_txt = re.sub(r"\s+", " ", str(act.get("text") or "").strip())

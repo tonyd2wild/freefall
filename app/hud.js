@@ -508,11 +508,11 @@ async function startMic() {
         lastSpeechAt = now;
         recordedChunks.push(copy);
 
-        if (!bargeInSent && now - speechStartedAt > 200 && agentState !== "idle") {
+        if (!bargeInSent && now - speechStartedAt > 350 && agentState !== "idle") {
           bargeInSent = true;
           sendJson({ type: "interrupt" });
         }
-        if (now - speechStartedAt > 10000) {
+        if (now - speechStartedAt > 12000) {
           flushRecordedSpeech(220);
         }
       } else {
@@ -520,11 +520,11 @@ async function startMic() {
           noiseFloor = noiseFloor * 0.96 + currentRms * 0.04;
         }
         preRollChunks.push(copy);
-        if (preRollChunks.length > 6) preRollChunks.shift();
+        if (preRollChunks.length > 14) preRollChunks.shift();
 
         if (isSpeaking) {
           recordedChunks.push(copy);
-          if (now - lastSpeechAt > 560) {
+          if (now - lastSpeechAt > 950) {
             flushRecordedSpeech(220);
           }
         }
