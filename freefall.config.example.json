@@ -1,0 +1,26 @@
+{
+  "stt_model": "base.en",
+  "presets": [
+    {
+      "id": "local-vllm",
+      "label": "Local vLLM (8000)",
+      "url": "http://localhost:8000/v1",
+      "model": "qwen4-35b-a3b",
+      "api_key": ""
+    },
+    {
+      "id": "ollama",
+      "label": "Ollama (11434)",
+      "url": "http://localhost:11434/v1",
+      "model": "qwen4:35b-a3b",
+      "api_key": ""
+    },
+    {
+      "id": "lmstudio",
+      "label": "LM Studio (1234)",
+      "url": "http://localhost:1234/v1",
+      "model": "local-model",
+      "api_key": ""
+    }
+  ]
+}

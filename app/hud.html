@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Freefall</title>
+  <style>
+    :root {
+      --pill-bg: rgba(24, 26, 32, 0.80);
+      --pill-border: rgba(255, 255, 255, 0.16);
+      --drawer-bg: rgba(18, 20, 26, 0.90);
+      --text: #f3f5fa;
+      --muted: #b5bcc8;
+      --dim: #7c8596;
+      --cyan: #38bdf8;
+      --indigo: #818cf8;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+      color: var(--text);
+      overflow: hidden;
+      user-select: none;
+    }
+    .stage {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      padding-bottom: 8px;
+      gap: 10px;
+    }
+
+    /* Popover Drawer */
+    .popover {
+      display: none;
+      width: 356px;
+      background: var(--drawer-bg);
+      backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      border: 1px solid var(--pill-border);
+      border-radius: 18px;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      padding: 12px 14px;
+      flex-direction: column;
+      gap: 10px;
+      -webkit-app-region: no-drag;
+    }
+    .popover.open { display: flex; }
+
+    .pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .pop-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--cyan), var(--indigo));
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.7);
+    }
+    .telem {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 9px;
+      padding: 4px 8px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    select {
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+    }
+    select option { background: #141824; color: #fff; }
+    .mode-seg {
+      display: flex;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 9px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .mode-btn {
+      background: transparent;
+      border: none;
+      color: var(--dim);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .mode-btn.active {
+      background: rgba(255, 255, 255, 0.16);
+      color: #fff;
+    }
+    .perm-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 500;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .perm-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--amber); }
+    .perm-pill.ok .perm-dot { background: var(--emerald); }
+    .perm-pill.bad .perm-dot { background: var(--red); }
+
+    .log-box {
+      height: 142px;
+      overflow-y: auto;
+      background: rgba(0, 0, 0, 0.30);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      border-radius: 11px;
+      padding: 7px 9px;
+      font-size: 11px;
+      line-height: 1.42;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      user-select: text;
+    }
+    .log-line { color: #cfd6e4; }
+    .log-line.voice { color: var(--cyan); }
+    .log-line.act { color: #a5b4fc; }
+    .log-line.warn { color: var(--amber); }
+    .log-line.err { color: var(--red); }
+
+    /* Minimalist Pill */
+    .pill {
+      width: 292px;
+      height: 48px;
+      padding: 0 14px 0 12px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      border: 1px solid var(--pill-border);
+      box-shadow:
+        0 10px 30px rgba(0, 0, 0, 0.45),
+        inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      -webkit-app-region: drag;
+      transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    .pill.compact-active {
+      width: 192px;
+      height: 46px;
+      padding: 0 12px;
+      justify-content: flex-start;
+      gap: 10px;
+      border-color: rgba(56, 189, 248, 0.34);
+      box-shadow:
+        0 10px 30px rgba(0, 0, 0, 0.48),
+        0 0 18px rgba(56, 189, 248, 0.16),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    }
+
+    .more-btn {
+      -webkit-app-region: no-drag;
+      width: 22px;
+      height: 22px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      opacity: 0.26;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      flex-shrink: 0;
+      transition: opacity 0.15s ease, background 0.15s ease;
+    }
+    .pill:hover .more-btn,
+    .more-btn.open {
+      opacity: 0.92;
+    }
+    .more-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
+    .idle-view {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .pill.compact-active .idle-view { display: none; }
+
+    .prompt-label {
+      -webkit-app-region: no-drag;
+      flex: 1;
+      font-size: 14.5px;
+      font-weight: 500;
+      color: #c2c8d4;
+      letter-spacing: -0.01em;
+      cursor: text;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 4px 2px;
+    }
+    .prompt-label:hover { color: #eef2f8; }
+    #cmdInput {
+      -webkit-app-region: no-drag;
+      display: none;
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    #cmdInput::placeholder { color: var(--dim); }
+    .idle-view.editing .prompt-label { display: none; }
+    .idle-view.editing #cmdInput { display: block; }
+
+    .mic-btn {
+      -webkit-app-region: no-drag;
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: #c2c8d4;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      position: relative;
+      transition: color 0.15s ease, background 0.15s ease, box-shadow 0.2s ease;
+    }
+    .mic-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+    .mic-btn.active {
+      color: var(--cyan);
+      background: rgba(56, 189, 248, 0.14);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+    }
+
+    /* Active Morph Orb View */
+    .active-view {
+      display: none;
+      width: 100%;
+      align-items: center;
+      justify-content: space-between;
+      gap: 9px;
+    }
+    .pill.compact-active .active-view { display: flex; }
+
+    .orb-wrap {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+    .orb {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      position: relative;
+      background: radial-gradient(circle at 35% 35%, #7dd3fc, #38bdf8 55%, #6366f1 100%);
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.65);
+    }
+    .orb.listening {
+      animation: orbBreath 1.4s ease-in-out infinite;
+    }
+    .orb.thinking {
+      background: conic-gradient(from 0deg, #38bdf8, #818cf8, #c084fc, #38bdf8);
+      animation: orbSpin 0.9s linear infinite;
+      box-shadow: 0 0 16px rgba(129, 140, 248, 0.7);
+    }
+    .orb.thinking::after {
+      content: "";
+      position: absolute;
+      inset: 4px;
+      border-radius: 50%;
+      background: #181a20;
+    }
+    .orb.working {
+      background: radial-gradient(circle at 35% 35%, #6ee7b7, #10b981 55%, #0ea5e9 100%);
+      box-shadow: 0 0 16px rgba(52, 211, 153, 0.75);
+      animation: orbBreath 0.85s ease-in-out infinite;
+    }
+    .orb.done {
+      background: radial-gradient(circle at 35% 35%, #a7f3d0, #34d399 70%);
+      box-shadow: 0 0 12px rgba(52, 211, 153, 0.6);
+    }
+    @keyframes orbSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    @keyframes orbBreath {
+      0%, 100% { transform: scale(0.92); opacity: 0.88; }
+      50% { transform: scale(1.08); opacity: 1; }
+    }
+
+    .status-label {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: #eef2f8;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mini-stop {
+      -webkit-app-region: no-drag;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .mini-stop.visible { display: flex; }
+    .mini-stop:hover {
+      background: rgba(248, 113, 113, 0.25);
+      border-color: rgba(248, 113, 113, 0.6);
+      color: #fecaca;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div id="popover" class="popover">
+      <div class="pop-head">
+        <div class="pop-title"><span class="brand-dot"></span>Freefall</div>
+        <div id="telemBadge" class="telem">Connecting…</div>
+      </div>
+
+      <div class="row">
+        <label class="chip">Model
+          <select id="modelSelect"></select>
+        </label>
+        <div class="mode-seg">
+          <button class="mode-btn active" data-mode="act">Act</button>
+          <button class="mode-btn" data-mode="guide">Guide</button>
+          <button class="mode-btn" data-mode="dry-run">Dry</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <label class="chip">Width
+          <select id="widthSelect">
+            <option value="960">960px</option>
+            <option value="1280" selected>1280px</option>
+            <option value="1440">1440px</option>
+          </select>
+        </label>
+        <label class="chip"><input id="vadToggle" type="checkbox" checked /> Hands-free</label>
+        <label class="chip"><input id="voiceReplyToggle" type="checkbox" checked /> Speak</label>
+      </div>
+
+      <div class="row">
+        <div style="display:flex;gap:6px;">
+          <button id="permMic" class="perm-pill"><span class="perm-dot"></span>Mic</button>
+          <button id="permScreen" class="perm-pill"><span class="perm-dot"></span>Screen</button>
+          <button id="permAccess" class="perm-pill"><span class="perm-dot"></span>Access</button>
+        </div>
+        <span id="shortcutHint" class="telem">Opt+Space · Say "stop"</span>
+      </div>
+
+      <div id="logBox" class="log-box">
+        <div class="log-line">Freefall ready · Option+Space toggles mic · Say "stop" anytime</div>
+      </div>
+    </div>
+
+    <div id="pill" class="pill">
+      <div id="idleView" class="idle-view">
+        <button id="moreBtn" class="more-btn" title="Settings & Log">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
+          </svg>
+        </button>
+        <span id="promptLabel" class="prompt-label">Control computer</span>
+        <input id="cmdInput" type="text" placeholder="Type command & press Enter…" />
+        <button id="micBtn" class="mic-btn" title="Toggle Hands-Free Mic (Option+Space)">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" x2="12" y1="19" y2="22"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="activeView" class="active-view">
+        <div class="orb-wrap">
+          <div id="orb" class="orb"></div>
+          <span id="statusLabel" class="status-label">Thinking</span>
+        </div>
+        <button id="stopBtn" class="mini-stop" title="Stop (Esc×2 / Cmd+Shift+.)">×</button>
+      </div>
+    </div>
+  </div>
+  <script src="hud.js"></script>
+</body>
+</html>

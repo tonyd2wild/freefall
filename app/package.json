@@ -1,0 +1,44 @@
+{
+  "name": "freefall-app",
+  "version": "0.2.0",
+  "description": "Freefall — local real-time hands-free macOS & Windows computer-use app",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:mac": "npx electron-builder --mac",
+    "build:win": "npx electron-builder --win"
+  },
+  "build": {
+    "appId": "com.freefall.app",
+    "productName": "Freefall",
+    "extraResources": [
+      {
+        "from": "../backend",
+        "to": "backend"
+      },
+      {
+        "from": "../pyproject.toml",
+        "to": "pyproject.toml"
+      },
+      {
+        "from": "../freefall.config.example.json",
+        "to": "freefall.config.example.json"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": [
+        "dmg"
+      ]
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}

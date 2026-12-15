@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+app/node_modules/
+app/dist/
+freefall.config.json
+bench_results.json
+bench_deepseek.json
+dry_run_steps/
+.DS_Store
+Thumbs.db
