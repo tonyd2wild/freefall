@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import platform
+import re
 import sys
 import tempfile
 import time
@@ -17,6 +18,42 @@ import numpy as np
 from backend.config import load_config
 
 PARAKEET_CACHE_DIR = Path.home() / ".cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2/snapshots"
+
+# Known Whisper hallucination phrases emitted on silence / mic pops
+_WHISPER_HALLUCINATIONS = frozenset({
+    "you",
+    "thank you",
+    "thanks",
+    "thanks for watching",
+    "thank you for watching",
+    "thank you so much for watching",
+    "please subscribe",
+    "subscribe",
+    "bye",
+    "bye bye",
+    "goodbye",
+    "see you next time",
+    "subtitles by the amara org community",
+    "amara org",
+    "mbc",
+    "music",
+    "applause",
+    "silence",
+    "blank audio",
+})
+
+
+def _filter_whisper_hallucination(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    # Strip bracketed/parenthesized non-speech tags like [BLANK_AUDIO], (music)
+    cleaned = re.sub(r"[\[(][^\]\)]{1,32}[\])]", " ", cleaned).strip()
+    norm = re.sub(r"[^a-z0-9\s]+", "", cleaned.lower()).strip()
+    norm = re.sub(r"\s+", " ", norm)
+    if not norm or norm in _WHISPER_HALLUCINATIONS:
+        return ""
+    return cleaned
 
 
 def _find_cached_parakeet_dir() -> str:
@@ -159,10 +196,26 @@ class LocalSTT:
                 pcm = wf.readframes(wf.getnframes())
             if sr == 16000 and ch == 1 and sw == 2:
                 samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-                if len(samples) == 0:
+                if len(samples) < 1600:
                     return ""
-                segments, _ = self._whisper_model.transcribe(samples, beam_size=1)
-                return " ".join(seg.text for seg in segments)
+                # Fast energy gate: skip near-silent buffers before running Whisper
+                rms = float(np.sqrt(np.mean(samples * samples)))
+                if rms < 0.0025:
+                    return ""
+                segments, _ = self._whisper_model.transcribe(
+                    samples,
+                    beam_size=1,
+                    language="en",
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6,
+                    log_prob_threshold=-1.0,
+                )
+                kept = []
+                for seg in segments:
+                    if getattr(seg, "no_speech_prob", 0.0) > 0.72 and getattr(seg, "avg_logprob", 0.0) < -0.55:
+                        continue
+                    kept.append(seg.text)
+                return _filter_whisper_hallucination(" ".join(kept))
         except Exception:
             pass
 
@@ -170,8 +223,14 @@ class LocalSTT:
             tmp.write(wav_bytes)
             tmp_path = tmp.name
         try:
-            segments, _ = self._whisper_model.transcribe(tmp_path, beam_size=1)
-            return " ".join(seg.text for seg in segments)
+            segments, _ = self._whisper_model.transcribe(
+                tmp_path,
+                beam_size=1,
+                language="en",
+                condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+            )
+            return _filter_whisper_hallucination(" ".join(seg.text for seg in segments))
         finally:
             try:
                 os.remove(tmp_path)

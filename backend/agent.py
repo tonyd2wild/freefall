@@ -15,8 +15,11 @@ import httpx
 from backend.config import load_config
 from backend.platform_control import (
     capture_screen_b64,
+    capture_zoom_crop_b64,
     execute_action,
     get_logical_screen_size,
+    get_narrow_window_at,
+    get_open_windows_summary,
     get_tts_command,
     sanitize_text,
     user_moved_mouse,
@@ -30,11 +33,12 @@ DOCK_NAME = "Taskbar" if sys.platform == "win32" else "Dock"
 
 ACT_SYSTEM_PROMPT = f"""You are Freefall, a real-time {OS_NAME} computer-use agent.
 Look at the current screenshot and execute the user's request step by step.
-Coordinate guide: the screenshot has 0..1000 ruler ticks along the top (x) and left (y) edges. If a red crosshair with (x,y) appears, that marks where your previous click landed—use it to self-correct if you missed.
-Output ONLY a single-line JSON object using normalized [0..1000] coordinates where (0,0) is top-left and (1000,1000) is bottom-right.
+Coordinate guide: output ONLY a single-line JSON object using normalized [0..1000] coordinates where (0,0) is top-left and (1000,1000) is bottom-right. If a red crosshair with (x,y) appears, that marks where your previous click landed—use it to self-correct if you missed.
 Allowed actions:
 - {{"action":"open_app","name":"{APP_EXAMPLE}"}}
+- {{"action":"open_url","url":"https://youtube.com","browser":"edge"}}
 - {{"action":"move_window","name":"Edge","position":"center"}}
+- {{"action":"close_window","name":"Notepad"}}
 - {{"action":"click","x":500,"y":300}}
 - {{"action":"double_click","x":500,"y":300}}
 - {{"action":"right_click","x":500,"y":300}}
@@ -47,9 +51,12 @@ Allowed actions:
 - {{"action":"ignore"}}
 - {{"action":"done","reason":"completed","say":"brief confirmation"}}
 Tips:
-- Always use {{"action":"open_app","name":"..."}} to open or switch {OS_NAME} apps instead of hunting in the {DOCK_NAME}.
-- For web navigation in a browser: once the browser is focused (click inside it if needed), prefer keyboard shortcuts over tiny toolbar icons — use {{"action":"hotkey","keys":["{MOD_KEY}","t"]}} for a new tab or {{"action":"hotkey","keys":["{MOD_KEY}","l"]}} for the address bar, then {{"action":"type","text":"https://youtube.com\\n"}}.
-- To move, center, snap, or maximize a window on Windows, ALWAYS prefer {{"action":"move_window","name":"Edge","position":"center"}} (positions: "center", "left", "right", "maximize", "minimize") instead of dragging! Only use drag for sliders/files/non-window items (or macOS windows by grabbing their very top title bar).
+- Use the "Open windows" list (when provided) to know exact window locations (e.g., Microsoft Edge vs Google Chrome) before clicking or switching apps.
+- Always use {{"action":"open_app","name":"..."}} to open or focus {OS_NAME} apps instead of hunting in the {DOCK_NAME}.
+- To open or navigate to a specific website or URL (especially in a specific browser like Edge or Chrome), ALWAYS use {{"action":"open_url","url":"https://...","browser":"edge"}} directly in one step instead of clicking the address bar.
+- To scroll once ("scroll down" / "scroll up"), emit one {{"action":"scroll",...}} and then emit {{"action":"done",...}} on the next step unless you are searching for something specific further down the page.
+- To move, center, snap, maximize, or minimize a window, ALWAYS use {{"action":"move_window","name":"Edge","position":"center"}} (positions: "center", "left", "right", "maximize", "minimize") instead of dragging.
+- To close an entire application window, use {{"action":"close_window","name":"Notepad"}}.
 - In hands-free mode, if the transcript is casual background chatter or not a computer request, emit {{"action":"ignore"}}.
 - To type and submit, end text with "\\n" ({{"action":"type","text":"Calculator\\n"}}) or follow with {{"action":"hotkey","keys":["enter"]}}.
 - As soon as the goal is visibly achieved, immediately emit {{"action":"done",...}} instead of repeating actions.
@@ -83,10 +90,11 @@ class AgentConfig:
     api_key: str = ""
     mode: str = "act"  # act | guide | dry-run
     width: int = field(default_factory=_default_capture_width)
-    quality: int = 85
+    quality: int = 80
     max_frames: int = 2
     max_steps: int = 15
-    settle_ms: int = 280
+    settle_ms: int = 220
+    draw_ruler: bool = False
     voice_reply: bool = True
     presets: List[Dict[str, str]] = field(default_factory=list)
 
@@ -112,6 +120,12 @@ ACTION_ALIASES: Dict[str, str] = {
     "drag_and_drop": "drag",
     "snap_window": "move_window",
     "center_window": "move_window",
+    "navigate": "open_url",
+    "goto": "open_url",
+    "go_to": "open_url",
+    "open_website": "open_url",
+    "close_app": "close_window",
+    "quit_app": "close_window",
 }
 
 
@@ -410,16 +424,69 @@ class FreefallAgent:
         tps = ((eff_tokens - 1) / (decode_ms / 1000.0)) if eff_tokens > 1 else (eff_tokens / (total_ms / 1000.0))
         return "".join(parts).strip(), ttft_ms, total_ms, eff_tokens, tps
 
+    async def _refine_click_with_zoom(
+        self,
+        goal: str,
+        nx: float,
+        ny: float,
+        bounds_norm: Optional[Tuple[float, float, float, float]] = None,
+        mark_center: bool = True,
+        step_context: str = "",
+    ) -> Optional[Tuple[float, float]]:
+        """Capture a native-res zoomed crop around (nx, ny) or a narrow window and refine click coords."""
+        try:
+            crop_url, (cx1, cy1, cx2, cy2) = await asyncio.to_thread(
+                capture_zoom_crop_b64,
+                nx,
+                ny,
+                120.0,
+                200.0,
+                1024,
+                self.config.quality,
+                mark_center,
+                bounds_norm,
+            )
+            zoom_prompt = (
+                f"You are Freefall in ZOOM PRECISION mode on {OS_NAME}. "
+                "This image is a crisp native-resolution zoomed view of the target window/region. "
+                "Output ONLY single-line JSON {\"action\":\"click\",\"x\":500,\"y\":500} in normalized [0..1000] coordinates of THIS zoomed image "
+                "(0,0 is top-left of this crop, 1000,1000 is bottom-right of this crop) targeting the exact next button/control to click."
+            )
+            msgs = [
+                {"role": "system", "content": zoom_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": crop_url}},
+                        {"type": "text", "text": f"Zoomed view. User command: {goal}{step_context}"},
+                    ],
+                },
+            ]
+            raw, _, _, _, _ = await self._stream_step(msgs)
+            zact = _parse_action(raw)
+            if "x" in zact and "y" in zact:
+                zx, zy = float(zact["x"]), float(zact["y"])
+                rx = round(cx1 + (zx / 1000.0) * (cx2 - cx1), 1)
+                ry = round(cy1 + (zy / 1000.0) * (cy2 - cy1), 1)
+                return rx, ry
+        except Exception:
+            pass
+        return None
+
     async def _run_loop(self, goal: str, use_fixture: bool = False) -> None:
         last_agent_cursor: Optional[Tuple[float, float]] = None
         last_click_norm: Optional[Tuple[float, float]] = None
         repeat_hint = ""
         typed_texts: set[str] = set()
+        seen_sys_actions: set[str] = set()
+        recent_click_pts: List[Tuple[str, float, float]] = []
         same_click_streak = 0
+        scroll_streak = 0
         open_app_streak = 0
         last_app_name = ""
         prose_retries = 0
         screen_w, screen_h = get_logical_screen_size()
+        is_ultrawide = screen_h > 0 and (screen_w / screen_h) >= 2.2
         sys_prompt = GUIDE_SYSTEM_PROMPT if self.config.mode == "guide" else ACT_SYSTEM_PROMPT
         max_steps = 1 if self.config.mode == "guide" else self.config.max_steps
 
@@ -443,8 +510,14 @@ class FreefallAgent:
                     use_fixture,
                     step,
                     last_click_norm,
-                    True,
+                    self.config.draw_ruler,
                 )
+
+                win_ctx = ""
+                if not use_fixture:
+                    win_summary = await asyncio.to_thread(get_open_windows_summary)
+                    if win_summary:
+                        win_ctx = "\n" + win_summary
 
                 ctx_note = ""
                 if step == 1 and self._recent_context:
@@ -454,7 +527,7 @@ class FreefallAgent:
                     "role": "user",
                     "content": [
                         {"type": "image_url", "image_url": {"url": data_url}},
-                        {"type": "text", "text": f"Step {step}. User command: {goal}{ctx_note}{repeat_hint}"},
+                        {"type": "text", "text": f"Step {step}. User command: {goal}{ctx_note}{repeat_hint}{win_ctx}"},
                     ],
                 })
                 repeat_hint = ""
@@ -542,9 +615,42 @@ class FreefallAgent:
                     self._recent_context = (self._recent_context + [f"{goal} -> opened {app_name}"])[-2:]
                     last_click_norm = None
                     same_click_streak = 0
+                elif kind == "open_url":
+                    target_url = str(act.get("url") or "").strip()
+                    browser_name = str(act.get("browser") or "").strip()
+                    sig = f"open_url:{target_url.lower()}:{browser_name.lower()}"
+                    if sig in seen_sys_actions:
+                        await self.emit({"type": "log", "level": "info", "message": f"Opened {target_url}."})
+                        break
+                    seen_sys_actions.add(sig)
+                    lbl = f"Opening {target_url}" if not browser_name else f"Opening {target_url} in {browser_name}"
+                    await self.emit({"type": "overlay", "kind": "pulse", "label": lbl, "active": self.config.mode == "act"})
+                    await self.emit({"type": "state", "state": "acting", "label": "Opening URL", "step": step, "goal": goal})
+                    await self.emit({"type": "log", "level": "info", "message": lbl})
+                    self._recent_context = (self._recent_context + [f"{goal} -> {lbl}"])[-2:]
+                    last_click_norm = None
+                    same_click_streak = 0
+                elif kind == "close_window":
+                    win_name = str(act.get("name") or "").strip()
+                    sig = f"close_window:{win_name.lower()}"
+                    if sig in seen_sys_actions:
+                        await self.emit({"type": "log", "level": "info", "message": f"Closed {win_name}."})
+                        break
+                    seen_sys_actions.add(sig)
+                    await self.emit({"type": "overlay", "kind": "pulse", "label": f"Closing {win_name}", "active": self.config.mode == "act"})
+                    await self.emit({"type": "state", "state": "acting", "label": f"Closing {win_name}", "step": step, "goal": goal})
+                    await self.emit({"type": "log", "level": "info", "message": f"Closing {win_name}…"})
+                    self._recent_context = (self._recent_context + [f"{goal} -> closed {win_name}"])[-2:]
+                    last_click_norm = None
+                    same_click_streak = 0
                 elif kind == "move_window":
                     win_name = str(act.get("name") or "").strip()
                     win_pos = str(act.get("position") or "center").strip()
+                    sig = f"move_window:{win_name.lower()}:{win_pos.lower()}"
+                    if sig in seen_sys_actions:
+                        await self.emit({"type": "log", "level": "info", "message": f"Moved {win_name} ({win_pos})."})
+                        break
+                    seen_sys_actions.add(sig)
                     await self.emit({
                         "type": "overlay",
                         "kind": "pulse",
@@ -558,6 +664,69 @@ class FreefallAgent:
                     same_click_streak = 0
                 elif "x" in act and "y" in act:
                     nx, ny = float(act["x"]), float(act["y"])
+                    if kind == "scroll":
+                        scroll_streak += 1
+                        if scroll_streak >= 3:
+                            await self.emit({"type": "log", "level": "info", "message": "Stopped after repeated scrolls."})
+                            break
+                        if scroll_streak >= 2:
+                            repeat_hint = " Note: you have already scrolled twice. If the page moved or cannot scroll further, emit done now."
+                        last_click_norm = None
+                        same_click_streak = 0
+                    elif kind in ("click", "double_click", "right_click", "drag"):
+                        scroll_streak = 0
+                        # Detect A-B-A-B 2-step alternating click loops
+                        recent_click_pts.append((kind, nx, ny))
+                        if len(recent_click_pts) >= 4:
+                            a1, b1, a2, b2 = recent_click_pts[-4:]
+                            if (
+                                a1[0] == a2[0] and b1[0] == b2[0]
+                                and abs(a1[1] - a2[1]) < 15.0 and abs(a1[2] - a2[2]) < 15.0
+                                and abs(b1[1] - b2[1]) < 15.0 and abs(b1[2] - b2[2]) < 15.0
+                            ):
+                                await self.emit({"type": "log", "level": "warn", "message": "Stopped alternating click loop."})
+                                break
+
+                        if last_click_norm is not None and abs(nx - last_click_norm[0]) < 18.0 and abs(ny - last_click_norm[1]) < 18.0:
+                            same_click_streak += 1
+                            if same_click_streak >= 2:
+                                await self.emit({"type": "log", "level": "warn", "message": f"Stopped after 3 identical {kind}s."})
+                                break
+                            # Adaptive two-stage zoom crop on missed click to nail small targets on ultrawide displays
+                            if kind in ("click", "double_click", "right_click") and not use_fixture and self.config.mode == "act":
+                                refined = await self._refine_click_with_zoom(goal, nx, ny, mark_center=True)
+                                if refined is not None:
+                                    nx, ny = refined
+                                    act["x"], act["y"] = nx, ny
+                                    await self.emit({"type": "log", "level": "info", "message": f"Zoom-refined click -> ({nx:.0f}, {ny:.0f})"})
+                            repeat_hint = (
+                                f" Note: your previous {kind} at ({int(round(last_click_norm[0]))}, {int(round(last_click_norm[1]))}) "
+                                "did not work—check the red crosshair showing where it landed and adjust coordinates or use a different action (like move_window or hotkey)."
+                            )
+                        else:
+                            same_click_streak = 0
+                            # On ultrawide screens, auto-zoom clicks inside narrow windows (e.g. Calculator <22% width)
+                            if is_ultrawide and kind in ("click", "double_click", "right_click") and not use_fixture and self.config.mode == "act":
+                                narrow_bounds = await asyncio.to_thread(get_narrow_window_at, nx, ny, 220.0)
+                                if narrow_bounds is not None:
+                                    step_ctx = f" (Step {step}; previous actions already done: {step - 1})" if step > 1 else ""
+                                    refined = await self._refine_click_with_zoom(
+                                        goal,
+                                        nx,
+                                        ny,
+                                        bounds_norm=narrow_bounds,
+                                        mark_center=False,
+                                        step_context=step_ctx,
+                                    )
+                                    if refined is not None:
+                                        nx, ny = refined
+                                        act["x"], act["y"] = nx, ny
+                                        await self.emit({"type": "log", "level": "info", "message": f"Window-zoom click -> ({nx:.0f}, {ny:.0f})"})
+                        last_click_norm = (nx, ny)
+                    else:
+                        scroll_streak = 0
+                        last_click_norm = None
+                        same_click_streak = 0
                     await self.emit({
                         "type": "overlay",
                         "kind": "point" if kind == "point" or self.config.mode != "act" else "click",
@@ -566,22 +735,6 @@ class FreefallAgent:
                         "label": act.get("label") or kind,
                         "active": self.config.mode == "act",
                     })
-                    if kind in ("click", "double_click", "right_click", "drag"):
-                        if last_click_norm is not None and abs(nx - last_click_norm[0]) < 18.0 and abs(ny - last_click_norm[1]) < 18.0:
-                            same_click_streak += 1
-                            if same_click_streak >= 2:
-                                await self.emit({"type": "log", "level": "warn", "message": f"Stopped after 3 identical {kind}s."})
-                                break
-                            repeat_hint = (
-                                f" Note: your previous {kind} at ({int(round(last_click_norm[0]))}, {int(round(last_click_norm[1]))}) "
-                                "did not work—check the red crosshair showing where it landed and adjust coordinates or use a different action (like move_window or hotkey)."
-                            )
-                        else:
-                            same_click_streak = 0
-                        last_click_norm = (nx, ny)
-                    else:
-                        last_click_norm = None
-                        same_click_streak = 0
                 else:
                     last_click_norm = None
                     same_click_streak = 0
@@ -605,12 +758,12 @@ class FreefallAgent:
                         break
 
                 if self.config.mode == "act" and not use_fixture:
-                    if kind not in ("open_app", "move_window"):
+                    if kind not in ("open_app", "move_window", "open_url", "close_window"):
                         await self.emit({"type": "state", "state": "acting", "label": "Working", "step": step, "goal": goal})
                     new_pos = await asyncio.to_thread(execute_action, act, screen_w, screen_h)
                     if new_pos is not None:
                         last_agent_cursor = new_pos
-                    if kind == "open_app":
+                    if kind in ("open_app", "open_url"):
                         await asyncio.sleep(0.55)
                     elif self.config.settle_ms > 0:
                         await asyncio.sleep(self.config.settle_ms / 1000.0)

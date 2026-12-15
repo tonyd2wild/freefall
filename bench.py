@@ -19,13 +19,20 @@ import httpx
 import mss
 from PIL import Image
 
-from ui_fixture import BBox, generate_ui_fixture
+from ui_fixture import BBox, generate_ui_fixture, generate_ultrawide_win_fixture
+from backend.platform_control import draw_vlm_aids
 
 RESOLUTIONS: List[Tuple[int, int]] = [
     (640, 360),
     (960, 540),
     (1280, 720),
     (1920, 1080),
+]
+
+ULTRAWIDE_RESOLUTIONS: List[Tuple[int, int]] = [
+    (1280, 360),
+    (1920, 540),
+    (2560, 720),
 ]
 
 SYSTEM_PROMPT = (
@@ -199,16 +206,172 @@ def parse_action_coords(text: str) -> Optional[Tuple[int, int]]:
     return None
 
 
-def eval_grounding(pred: Optional[Tuple[int, int]], bbox: BBox) -> Tuple[bool, float]:
+def eval_grounding(pred: Optional[Tuple[int, int]], bbox: BBox, pad: int = 8) -> Tuple[bool, float]:
     """Return (hit_inside_bbox, euclidean_distance_to_bbox_center_in_1000_space)."""
     cx = (bbox[0] + bbox[2]) / 2.0
     cy = (bbox[1] + bbox[3]) / 2.0
     if pred is None:
         return False, 999.0
     px, py = pred
-    hit = (bbox[0] - 8 <= px <= bbox[2] + 8) and (bbox[1] - 8 <= py <= bbox[3] + 8)
+    hit = (bbox[0] - pad <= px <= bbox[2] + pad) and (bbox[1] - pad <= py <= bbox[3] + pad)
     dist = math.hypot(px - cx, py - cy)
     return hit, dist
+
+
+def bench_ultrawide_grounding(
+    client: httpx.Client,
+    url: str,
+    model: str,
+    qualities: List[int] = [75, 85],
+    ruler_modes: List[bool] = [False, True],
+    two_stage_zoom: bool = False,
+    with_window_context: bool = True,
+) -> List[Dict[str, Any]]:
+    """Run 12-target 32:9 Windows 11 ultrawide grounding sweep across resolutions, quality, rulers, and zoom."""
+    ctx_label = "WITH Window Context" if with_window_context else "NO Window Context"
+    print(f"\n## Ultrawide 32:9 Windows Grounding Sweep ({ctx_label}, 12 Small & Medium Targets)\n")
+    sys_prompt_plain = (
+        "You are a precise Windows 11 desktop control agent on a 32:9 ultrawide monitor. "
+        "Use the Open windows bounds when provided to distinguish apps (e.g., Chrome vs Edge). "
+        "Look at the screenshot and output ONLY a single-line JSON object using normalized [0..1000] coordinates "
+        "where (0,0) is top-left and (1000,1000) is bottom-right. "
+        'Format: {"action":"click","x":500,"y":500}. No prose, no markdown.'
+    )
+    sys_prompt_ruler = (
+        "You are a precise Windows 11 desktop control agent on a 32:9 ultrawide monitor. "
+        "The screenshot has 0..1000 coordinate ruler ticks along the top (x) and left (y) edges. "
+        "Use the Open windows bounds when provided to distinguish apps (e.g., Chrome vs Edge). "
+        "Output ONLY a single-line JSON object using normalized [0..1000] coordinates "
+        "where (0,0) is top-left and (1000,1000) is bottom-right. "
+        'Format: {"action":"click","x":500,"y":500}. No prose, no markdown.'
+    )
+    fixture_win_ctx = (
+        "\nOpen windows (front-to-back, normalized 0..1000 bounds):\n"
+        '- Google Chrome ("YouTube - Home") x=328..668, y=18..912 [FOCUSED]\n'
+        '- Microsoft Edge ("GitHub - freefall") x=686..986, y=20..912\n'
+        '- OBS Studio ("OBS Studio 31.0 - Profile: Stream") x=15..310, y=20..910'
+        if with_window_context
+        else ""
+    )
+
+    rows: List[Dict[str, Any]] = []
+    # Base high-res canvas (simulates capturing 7680x2160 / 3840x1080 then downscaling)
+    base_img, targets = generate_ultrawide_win_fixture(3840, 1080)
+
+    for w, h in ULTRAWIDE_RESOLUTIONS:
+        resized = base_img.resize((w, h), Image.Resampling.LANCZOS)
+        for draw_ruler in ruler_modes:
+            for q in qualities:
+                frame = draw_vlm_aids(resized, draw_ruler=draw_ruler) if draw_ruler else resized
+                data_url, enc_ms, kb = encode_image_b64(frame, quality=q)
+                sp = sys_prompt_ruler if draw_ruler else sys_prompt_plain
+
+                strict_hits = 0
+                pad_hits = 0
+                dists: List[float] = []
+                totals: List[float] = []
+                misses: List[Dict[str, Any]] = []
+
+                for task_prompt, bbox in targets.items():
+                    msgs = [
+                        {"role": "system", "content": sp},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                                {"type": "text", "text": f"Task: {task_prompt}{fixture_win_ctx}"},
+                            ],
+                        },
+                    ]
+                    m = stream_chat(client, url, model, msgs, max_tokens=40, temperature=0.0, enable_thinking=False)
+                    if m.error:
+                        misses.append({"task": task_prompt, "error": m.error})
+                        continue
+                    pred = parse_action_coords(m.content)
+                    step_ms = m.total_ms
+
+                    # Optional two-stage crop refinement around initial prediction
+                    if two_stage_zoom and pred is not None:
+                        px0, py0 = pred
+                        # Crop 26% width x 42% height region from full-res base_img around initial guess
+                        half_w = 130.0
+                        half_h = 210.0
+                        cx1 = max(0.0, min(1000.0 - 2 * half_w, px0 - half_w))
+                        cy1 = max(0.0, min(1000.0 - 2 * half_h, py0 - half_h))
+                        cx2 = cx1 + 2 * half_w
+                        cy2 = cy1 + 2 * half_h
+                        crop_box_px = (
+                            int(round(cx1 * base_img.width / 1000.0)),
+                            int(round(cy1 * base_img.height / 1000.0)),
+                            int(round(cx2 * base_img.width / 1000.0)),
+                            int(round(cy2 * base_img.height / 1000.0)),
+                        )
+                        crop = base_img.crop(crop_box_px)
+                        crop = draw_vlm_aids(crop, draw_ruler=True)
+                        crop_url, _, _ = encode_image_b64(crop, quality=q)
+                        m2 = stream_chat(
+                            client,
+                            url,
+                            model,
+                            [
+                                {"role": "system", "content": sys_prompt_ruler},
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "image_url", "image_url": {"url": crop_url}},
+                                        {"type": "text", "text": f"Zoomed-in view. Task: {task_prompt}"},
+                                    ],
+                                },
+                            ],
+                            max_tokens=40,
+                            temperature=0.0,
+                            enable_thinking=False,
+                        )
+                        step_ms += m2.total_ms
+                        pred2 = parse_action_coords(m2.content)
+                        if pred2 is not None:
+                            # Map zoomed [0..1000] back to full-screen [0..1000]
+                            rx = cx1 + (pred2[0] / 1000.0) * (cx2 - cx1)
+                            ry = cy1 + (pred2[1] / 1000.0) * (cy2 - cy1)
+                            pred = (int(round(rx)), int(round(ry)))
+
+                    totals.append(step_ms)
+                    s_hit, dist = eval_grounding(pred, bbox, pad=0)
+                    p_hit, _ = eval_grounding(pred, bbox, pad=6)
+                    if s_hit:
+                        strict_hits += 1
+                    if p_hit:
+                        pad_hits += 1
+                    else:
+                        misses.append({"task": task_prompt, "pred": pred, "bbox": bbox, "err": round(dist, 1)})
+                    dists.append(dist)
+
+                n = len(targets)
+                avg_ms = statistics.mean(totals) if totals else 0.0
+                avg_err = statistics.mean(dists) if dists else 999.0
+                row = {
+                    "resolution": f"{w}x{h}",
+                    "ruler": draw_ruler,
+                    "quality": q,
+                    "zoom": two_stage_zoom,
+                    "payload_kb": round(kb, 1),
+                    "enc_ms": round(enc_ms, 1),
+                    "avg_vlm_ms": round(avg_ms, 1),
+                    "strict_hits": strict_hits,
+                    "pad6_hits": pad_hits,
+                    "trials": n,
+                    "strict_pct": round(100.0 * strict_hits / n, 1),
+                    "pad6_pct": round(100.0 * pad_hits / n, 1),
+                    "avg_err": round(avg_err, 1),
+                    "misses": misses,
+                }
+                rows.append(row)
+                print(
+                    f"| {w}x{h} | ruler={str(draw_ruler):5s} | q={q} | zoom={str(two_stage_zoom):5s} | "
+                    f"{kb:5.1f}KB | vlm={avg_ms:5.0f}ms | strict={strict_hits:2d}/{n} ({row['strict_pct']:5.1f}%) | "
+                    f"±6={pad_hits:2d}/{n} ({row['pad6_pct']:5.1f}%) | err={avg_err:4.1f} |"
+                )
+    return rows
 
 
 def bench_text_baseline(client: httpx.Client, url: str, model: str) -> List[Dict[str, Any]]:
@@ -496,6 +659,8 @@ def main() -> None:
     parser.add_argument("--url", default=os.environ.get("FREEFALL_URL", "http://localhost:8000/v1"))
     parser.add_argument("--model", default=os.environ.get("FREEFALL_MODEL", "qwen4-35b-a3b"))
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--ultrawide", action="store_true", help="Run 32:9 ultrawide Windows grounding sweep")
+    parser.add_argument("--zoom", action="store_true", help="Include two-stage crop zoom in ultrawide sweep")
     parser.add_argument("--out", default="bench_results.json")
     args = parser.parse_args()
 
@@ -514,6 +679,36 @@ def main() -> None:
         if w.error:
             raise SystemExit(f"Warmup failed: {w.error}")
         print(f"Warmup OK ({w.total_ms:.1f} ms, content={w.content!r})")
+
+        if args.ultrawide:
+            uw_rows = bench_ultrawide_grounding(
+                client,
+                args.url,
+                args.model,
+                qualities=[75, 85],
+                ruler_modes=[False, True],
+                two_stage_zoom=False,
+            )
+            zoom_rows: List[Dict[str, Any]] = []
+            if args.zoom:
+                zoom_rows = bench_ultrawide_grounding(
+                    client,
+                    args.url,
+                    args.model,
+                    qualities=[85],
+                    ruler_modes=[True],
+                    two_stage_zoom=True,
+                )
+            summary = {
+                "url": args.url,
+                "model": args.model,
+                "mode": "ultrawide_32_9",
+                "single_stage": uw_rows,
+                "two_stage_zoom": zoom_rows,
+            }
+            Path(args.out).write_text(json.dumps(summary, indent=2))
+            print(f"\nSaved ultrawide results to `{args.out}`.")
+            return
 
         text_res = bench_text_baseline(client, args.url, args.model)
         avg_cap_ms, cap_note, local_rows = bench_local_capture()

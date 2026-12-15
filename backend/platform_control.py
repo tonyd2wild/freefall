@@ -92,6 +92,31 @@ WIN_APP_ALIASES: Dict[str, str] = {
     "discord": "discord:",
     "slack": "slack",
     "obsidian": "obsidian:",
+    "obs": "obs64",
+    "obs studio": "obs64",
+    "streamlabs": "Streamlabs Desktop",
+    "paint": "mspaint",
+    "task manager": "taskmgr",
+}
+
+WIN_PROC_FRIENDLY: Dict[str, str] = {
+    "msedge": "Microsoft Edge",
+    "chrome": "Google Chrome",
+    "obs64": "OBS Studio",
+    "notepad": "Notepad",
+    "calculatorapp": "Calculator",
+    "applicationframehost": "Windows App",
+    "explorer": "File Explorer",
+    "code": "VS Code",
+    "windowsterminal": "Windows Terminal",
+    "discord": "Discord",
+    "spotify": "Spotify",
+    "slack": "Slack",
+    "streamlabs desktop": "Streamlabs",
+    "streamlabs obs": "Streamlabs",
+    "telegram": "Telegram",
+    "rodecaster app": "RØDECaster App",
+    "antigravity": "Antigravity",
 }
 
 MAC_KEYCODE_MAP: Dict[str, int] = {
@@ -208,6 +233,182 @@ def user_moved_mouse(last_cursor: Optional[Tuple[float, float]], threshold_px: f
     return dist > threshold_px, dist
 
 
+def _win_is_cloaked(hwnd: int) -> bool:
+    """Return True if a Windows 10/11 window is cloaked (hidden UWP/virtual-desktop window)."""
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        cloaked = ctypes.c_int(0)
+        hr = dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            14,  # DWMWA_CLOAKED
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _win_force_foreground(hwnd: int) -> None:
+    """Reliably raise and focus a window on Windows 11."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    fg = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached_fg = False
+    attached_tgt = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid:
+            attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached_tgt:
+            user32.AttachThreadInput(cur_tid, tgt_tid, False)
+        if attached_fg:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
+def _list_win_windows() -> List[Dict[str, Any]]:
+    """Enumerate visible top-level desktop windows in Z-order with normalized [0..1000] bounds."""
+    if not IS_WIN:
+        return []
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    sw, sh = get_logical_screen_size()
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    results: List[Dict[str, Any]] = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _cb(hwnd_val: int, _lparam: int) -> bool:
+        if not hwnd_val or not user32.IsWindowVisible(hwnd_val):
+            return True
+        if _win_is_cloaked(hwnd_val):
+            return True
+        ex_style = user32.GetWindowLongW(hwnd_val, -20)  # GWL_EXSTYLE
+        if ex_style & 0x00000080:  # WS_EX_TOOLWINDOW
+            return True
+        length = user32.GetWindowTextLengthW(hwnd_val)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd_val, buf, length + 1)
+        title = sanitize_text(buf.value).strip()
+        if not title:
+            return True
+        tl = title.lower()
+        if "freefall" in tl or tl in ("program manager", "windows input experience", "nvidia geforce overlay"):
+            return True
+
+        wr = _RECT()
+        user32.GetWindowRect(hwnd_val, ctypes.byref(wr))
+        w = wr.right - wr.left
+        h = wr.bottom - wr.top
+        is_min = bool(user32.IsIconic(hwnd_val))
+        if not is_min and (w < 120 or h < 80):
+            return True
+
+        proc_name = ""
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid))
+        if pid.value:
+            hproc = kernel32.OpenProcess(0x0400 | 0x0010, False, pid.value)
+            if hproc:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(260)
+                    if psapi.GetModuleBaseNameW(hproc, None, pbuf, 260) > 0:
+                        proc_name = os.path.splitext(pbuf.value)[0].lower()
+                finally:
+                    kernel32.CloseHandle(hproc)
+
+        friendly = WIN_PROC_FRIENDLY.get(proc_name, proc_name or "App")
+        x1 = int(round(max(0.0, min(1000.0, wr.left * 1000.0 / max(1.0, sw)))))
+        y1 = int(round(max(0.0, min(1000.0, wr.top * 1000.0 / max(1.0, sh)))))
+        x2 = int(round(max(0.0, min(1000.0, wr.right * 1000.0 / max(1.0, sw)))))
+        y2 = int(round(max(0.0, min(1000.0, wr.bottom * 1000.0 / max(1.0, sh)))))
+
+        results.append({
+            "hwnd": int(hwnd_val),
+            "proc": proc_name,
+            "app": friendly,
+            "title": title[:72],
+            "bounds": (x1, y1, x2, y2),
+            "focused": int(hwnd_val) == fg_hwnd,
+            "minimized": is_min,
+        })
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return results
+
+
+def get_open_windows_summary(max_windows: int = 8) -> str:
+    """Return a concise prompt snippet listing visible open desktop windows and their 0..1000 bounds."""
+    if not IS_WIN:
+        return ""
+    wins = [w for w in _list_win_windows() if not w["minimized"]][:max_windows]
+    if not wins:
+        return ""
+    lines = ["Open windows (front-to-back, normalized 0..1000 bounds):"]
+    for w in wins:
+        x1, y1, x2, y2 = w["bounds"]
+        focus_tag = " [FOCUSED]" if w["focused"] else ""
+        lines.append(f'- {w["app"]} ("{w["title"]}") x={x1}..{x2}, y={y1}..{y2}{focus_tag}')
+    return "\n".join(lines)
+
+
+def _find_win_window(name: str) -> Optional[Dict[str, Any]]:
+    """Find best matching top-level Windows window by app name, process alias, or title substring."""
+    query = sanitize_text(name).strip().lower()
+    if not query:
+        return None
+    alias_proc = WIN_APP_ALIASES.get(query, query).rstrip(":").lower()
+    # Map calc -> calculator / calculatorapp for matching existing UWP Calculator window
+    extra_aliases = {alias_proc, query}
+    if alias_proc == "calc" or "calc" in query:
+        extra_aliases.update({"calculator", "calculatorapp"})
+    if "edge" in query:
+        extra_aliases.update({"msedge", "microsoft edge"})
+    if "chrome" in query:
+        extra_aliases.update({"chrome", "google chrome"})
+
+    best: Optional[Tuple[int, Dict[str, Any]]] = None
+    for idx, w in enumerate(_list_win_windows()):
+        tl = w["title"].lower()
+        pl = w["proc"].lower()
+        al = w["app"].lower()
+        score = 0
+        if pl in extra_aliases:
+            score += 6
+        elif any(a and a in pl for a in extra_aliases):
+            score += 3
+        if al == query or al in extra_aliases:
+            score += 5
+        elif query in al:
+            score += 3
+        if query in tl:
+            score += 4
+        elif any(a and len(a) >= 3 and a in tl for a in extra_aliases):
+            score += 2
+        if score > 0:
+            # Prefer non-minimized and higher Z-order slightly
+            total_score = score * 100 - idx - (50 if w["minimized"] else 0)
+            if best is None or total_score > best[0]:
+                best = (total_score, w)
+    return best[1] if best else None
+
+
 def open_app(name: str) -> str:
     """Launch or focus an application by spoken alias or executable/bundle name."""
     raw = sanitize_text(name).strip()
@@ -218,6 +419,10 @@ def open_app(name: str) -> str:
         subprocess.Popen(["open", "-a", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return resolved
     if IS_WIN:
+        existing = _find_win_window(raw)
+        if existing is not None:
+            _win_force_foreground(existing["hwnd"])
+            return existing["app"] or raw
         resolved = WIN_APP_ALIASES.get(raw.lower(), raw)
         subprocess.Popen(
             ["cmd", "/c", "start", "", resolved],
@@ -225,82 +430,90 @@ def open_app(name: str) -> str:
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        # Wait briefly for newly spawned Windows/UWP apps (Notepad, Calculator, etc.) to appear
+        deadline = time.perf_counter() + 1.8
+        while time.perf_counter() < deadline:
+            time.sleep(0.15)
+            spawned = _find_win_window(raw)
+            if spawned is not None:
+                _win_force_foreground(spawned["hwnd"])
+                break
         return resolved
     return raw
+
+
+def open_url(url: str, browser: str = "") -> str:
+    """Open an http(s) URL in a specific browser (e.g. edge, chrome) or the OS default browser."""
+    clean = sanitize_text(url).strip()
+    if not clean:
+        return ""
+    if not clean.startswith(("http://", "https://")):
+        clean = "https://" + clean
+    br = sanitize_text(browser).strip().lower()
+
+    if IS_MAC:
+        if br:
+            app_name = MAC_APP_ALIASES.get(br, browser.strip())
+            subprocess.Popen(["open", "-a", app_name, clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["open", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return clean
+
+    if IS_WIN:
+        exe = ""
+        if "edge" in br:
+            exe = "msedge"
+        elif "chrome" in br:
+            exe = "chrome"
+        if exe:
+            subprocess.Popen(
+                ["cmd", "/c", "start", "", exe, clean],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            # Also raise the browser window if already open
+            existing = _find_win_window(br)
+            if existing is not None:
+                _win_force_foreground(existing["hwnd"])
+        else:
+            os.startfile(clean)  # type: ignore[attr-defined]
+        return clean
+    return clean
+
+
+def close_window_win(name: str) -> bool:
+    """Cleanly close a matching Windows application window via WM_CLOSE."""
+    if not IS_WIN:
+        return False
+    target = _find_win_window(name)
+    if target is None:
+        return False
+    ctypes.windll.user32.PostMessageW(target["hwnd"], 0x0010, 0, 0)  # WM_CLOSE
+    return True
 
 
 def move_window_win(name: str, position: str = "center") -> bool:
     """Find a visible top-level Windows window by title or exe alias and reposition/focus it."""
     if not IS_WIN:
         return False
-    query = sanitize_text(name).strip().lower()
     pos = sanitize_text(position).strip().lower() or "center"
-    if not query:
+    target = _find_win_window(name)
+    if target is None:
         return False
 
-    alias_proc = WIN_APP_ALIASES.get(query, query).rstrip(":")
     user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-    psapi = ctypes.windll.psapi
+    hwnd = target["hwnd"]
 
     class _RECT(ctypes.Structure):
         _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-
-    matches: List[Tuple[int, int, str]] = []  # (score, hwnd, title)
-
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    def _enum_cb(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value
-        tl = title.lower()
-        if "freefall" in tl:
-            return True
-
-        proc_name = ""
-        pid = ctypes.c_ulong(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value:
-            hproc = kernel32.OpenProcess(0x0400 | 0x0010, False, pid.value)  # QUERY_INFO | VM_READ
-            if hproc:
-                try:
-                    pbuf = ctypes.create_unicode_buffer(260)
-                    if psapi.GetModuleBaseNameW(hproc, None, pbuf, 260) > 0:
-                        proc_name = os.path.splitext(pbuf.value)[0].lower()
-                finally:
-                    kernel32.CloseHandle(hproc)
-
-        score = 0
-        if proc_name and (proc_name == alias_proc or proc_name == query):
-            score += 4
-        elif proc_name and (alias_proc in proc_name or query in proc_name):
-            score += 2
-        if query in tl:
-            score += 3
-        elif alias_proc and alias_proc in tl:
-            score += 2
-        if score > 0:
-            matches.append((score, hwnd, title))
-        return True
-
-    user32.EnumWindows(_enum_cb, 0)
-    if not matches:
-        return False
-
-    matches.sort(key=lambda item: item[0], reverse=True)
-    hwnd = matches[0][1]
 
     if pos == "minimize":
         user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
         return True
     if pos == "maximize":
         user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
-        user32.SetForegroundWindow(hwnd)
+        _win_force_foreground(hwnd)
         return True
 
     user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -324,14 +537,13 @@ def move_window_win(name: str, position: str = "center") -> bool:
         new_h = wa_h
         new_x, new_y = wa.right - new_w, wa.top
     else:  # center / middle
-        # On ultrawide, keep comfortable width (~38%-45% of screen if current window is too narrow or huge)
         new_w = cur_w if (not is_ultrawide or 0.25 * wa_w <= cur_w <= 0.65 * wa_w) else int(wa_w * 0.42)
-        new_h = cur_h if cur_h >= 0.6 * wa_h else int(wa_h * 0.88)
+        new_h = cur_h if cur_h >= 0.55 * wa_h else int(wa_h * 0.85)
         new_x = wa.left + (wa_w - new_w) // 2
         new_y = wa.top + (wa_h - new_h) // 2
 
     user32.SetWindowPos(hwnd, 0, new_x, new_y, new_w, new_h, 0x0040)  # SWP_SHOWWINDOW
-    user32.SetForegroundWindow(hwnd)
+    _win_force_foreground(hwnd)
     return True
 
 
@@ -419,7 +631,8 @@ def capture_screen_b64(
     t1 = time.perf_counter()
     if img.width != target_width:
         new_h = max(1, int(round(img.height * (target_width / img.width))))
-        resized = img.resize((target_width, new_h), Image.Resampling.LANCZOS)
+        resample = Image.Resampling.BOX if img.width > target_width else Image.Resampling.LANCZOS
+        resized = img.resize((target_width, new_h), resample)
     else:
         resized = img
 
@@ -429,6 +642,95 @@ def capture_screen_b64(
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     enc_ms = (time.perf_counter() - t1) * 1000.0
     return f"data:image/jpeg;base64,{b64}", cap_ms, enc_ms, annotated.width, annotated.height
+
+
+def capture_zoom_crop_b64(
+    center_nx: float,
+    center_ny: float,
+    half_w_norm: float = 120.0,
+    half_h_norm: float = 200.0,
+    max_width: int = 1280,
+    quality: int = 85,
+    mark_center: bool = True,
+    bounds_norm: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[str, Tuple[float, float, float, float]]:
+    """Capture a full-res zoomed crop around normalized (center_nx, center_ny) or explicit bounds_norm.
+
+    Returns (data_url, (cx1, cy1, cx2, cy2)) in full-screen [0..1000] coordinates.
+    """
+    if IS_MAC:
+        tmp_path = os.path.join(tempfile.gettempdir(), f"freefall_zoom_{os.getpid()}.jpg")
+        subprocess.run(
+            ["screencapture", "-x", "-m", "-t", "jpg", tmp_path],
+            check=True,
+            timeout=2.5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with Image.open(tmp_path) as raw_img:
+            img = raw_img.convert("RGB")
+    else:
+        import mss
+
+        with mss.MSS() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            shot = sct.grab(mon)
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+    if bounds_norm is not None:
+        cx1 = max(0.0, min(999.0, float(bounds_norm[0])))
+        cy1 = max(0.0, min(999.0, float(bounds_norm[1])))
+        cx2 = max(cx1 + 1.0, min(1000.0, float(bounds_norm[2])))
+        cy2 = max(cy1 + 1.0, min(1000.0, float(bounds_norm[3])))
+    else:
+        cx1 = max(0.0, min(1000.0 - 2.0 * half_w_norm, center_nx - half_w_norm))
+        cy1 = max(0.0, min(1000.0 - 2.0 * half_h_norm, center_ny - half_h_norm))
+        cx2 = min(1000.0, cx1 + 2.0 * half_w_norm)
+        cy2 = min(1000.0, cy1 + 2.0 * half_h_norm)
+
+    box_px = (
+        int(round(cx1 * img.width / 1000.0)),
+        int(round(cy1 * img.height / 1000.0)),
+        max(1, int(round(cx2 * img.width / 1000.0))),
+        max(1, int(round(cy2 * img.height / 1000.0))),
+    )
+    crop = img.crop(box_px)
+    if crop.width > max_width:
+        nh = max(1, int(round(crop.height * (max_width / crop.width))))
+        crop = crop.resize((max_width, nh), Image.Resampling.BOX)
+
+    if mark_center:
+        rel_x = (center_nx - cx1) / max(1e-6, (cx2 - cx1)) * 1000.0
+        rel_y = (center_ny - cy1) / max(1e-6, (cy2 - cy1)) * 1000.0
+        annotated = draw_vlm_aids(crop, last_click=(rel_x, rel_y), draw_ruler=False)
+    else:
+        annotated = crop
+    buf = io.BytesIO()
+    annotated.save(buf, format="JPEG", quality=quality)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", (cx1, cy1, cx2, cy2)
+
+
+def get_narrow_window_at(nx: float, ny: float, max_width_norm: float = 220.0) -> Optional[Tuple[float, float, float, float]]:
+    """If (nx, ny) lies inside a visible narrow Windows window (e.g. Calculator on ultrawide), return its padded 0..1000 bounds."""
+    if not IS_WIN:
+        return None
+    for w in _list_win_windows():
+        if w["minimized"]:
+            continue
+        x1, y1, x2, y2 = w["bounds"]
+        if x1 <= nx <= x2 and y1 <= ny <= y2:
+            if (x2 - x1) <= max_width_norm:
+                pad_x = 12.0
+                pad_y = 20.0
+                return (
+                    max(0.0, x1 - pad_x),
+                    max(0.0, y1 - pad_y),
+                    min(1000.0, x2 + pad_x),
+                    min(1000.0, y2 + pad_y),
+                )
+            return None
+    return None
 
 
 def norm_to_logical(nx: float, ny: float, screen_w: float, screen_h: float) -> Tuple[float, float]:
@@ -694,6 +996,10 @@ def execute_action(act: Dict[str, Any], screen_w: float, screen_h: float) -> Opt
         _hotkey(list(act.get("keys") or []))
     elif kind == "open_app":
         open_app(str(act.get("name", "")))
+    elif kind == "open_url":
+        open_url(str(act.get("url", "")), str(act.get("browser", "")))
+    elif kind == "close_window":
+        close_window_win(str(act.get("name", "")))
     elif kind == "move_window":
         move_window_win(str(act.get("name", "")), str(act.get("position", "center")))
     elif kind == "scroll":
