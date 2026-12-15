@@ -80,9 +80,22 @@ class LocalSTT:
 
             stt_model = load_config().get("stt_model", "base.en")
             device, compute_type = _detect_whisper_device()
-            self._whisper_model = WhisperModel(stt_model, device=device, compute_type=compute_type)
-            self.engine_name = f"faster-whisper ({stt_model}, {device})"
-            return
+            probe_audio = np.zeros(4000, dtype=np.float32)
+            try:
+                model = WhisperModel(stt_model, device=device, compute_type=compute_type)
+                # Verify inference actually works (e.g., cuBLAS/cuDNN DLLs present when device=="cuda").
+                list(model.transcribe(probe_audio, beam_size=1)[0])
+                self._whisper_model = model
+                self.engine_name = f"faster-whisper ({stt_model}, {device})"
+                return
+            except Exception:
+                if device == "cpu":
+                    raise
+                model = WhisperModel(stt_model, device="cpu", compute_type="int8")
+                list(model.transcribe(probe_audio, beam_size=1)[0])
+                self._whisper_model = model
+                self.engine_name = f"faster-whisper ({stt_model}, cpu)"
+                return
         except Exception as fw_err:
             raise RuntimeError(
                 f"Failed to load local STT. parakeet={parakeet_exc}; faster-whisper={fw_err}"
@@ -138,6 +151,21 @@ class LocalSTT:
             return res.text or ""
 
     def _transcribe_whisper(self, wav_bytes: bytes) -> str:
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                sr = wf.getframerate()
+                ch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                pcm = wf.readframes(wf.getnframes())
+            if sr == 16000 and ch == 1 and sw == 2:
+                samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                if len(samples) == 0:
+                    return ""
+                segments, _ = self._whisper_model.transcribe(samples, beam_size=1)
+                return " ".join(seg.text for seg in segments)
+        except Exception:
+            pass
+
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
             tmp.write(wav_bytes)
             tmp_path = tmp.name
