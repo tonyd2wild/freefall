@@ -58,6 +58,8 @@ Tips:
 - To scroll once ("scroll down" / "scroll up"), emit one {{"action":"scroll",...}} and then emit {{"action":"done",...}} on the next step unless you are searching for something specific further down the page.
 - To move, center, snap, maximize, or minimize a window, ALWAYS use {{"action":"move_window","name":"Edge","position":"center"}} (positions: "center", "left", "right", "maximize", "minimize") instead of dragging.
 - To close an entire application window, use {{"action":"close_window","name":"Notepad"}}.
+- After clicking a text box, search field, or email body ONCE, immediately emit {{"action":"type","text":"..."}} on the next step—empty text fields look unchanged when focused, so do NOT click them twice.
+- In email compose (like Gmail): type the recipient ending with enter, click the message body once, type the body text, then click Send or use hotkey ["{MOD_KEY}","enter"].
 - In hands-free mode, if the transcript is casual background chatter or not a computer request, emit {{"action":"ignore"}}.
 - To type and submit, end text with "\\n" ({{"action":"type","text":"Calculator\\n"}}) or follow with {{"action":"hotkey","keys":["enter"]}}.
 - As soon as the goal is visibly achieved, immediately emit {{"action":"done",...}} instead of repeating actions.
@@ -704,8 +706,9 @@ class FreefallAgent:
                                     act["x"], act["y"] = nx, ny
                                     await self.emit({"type": "log", "level": "info", "message": f"Zoom-refined click -> ({nx:.0f}, {ny:.0f})"})
                             repeat_hint = (
-                                f" Note: your previous {kind} at ({int(round(last_click_norm[0]))}, {int(round(last_click_norm[1]))}) "
-                                "did not work—check the red crosshair showing where it landed and adjust coordinates or use a different action (like move_window or hotkey)."
+                                f" Note: you already performed {kind} at ({int(round(last_click_norm[0]))}, {int(round(last_click_norm[1]))}). "
+                                "If that is a text box or message body, it is ALREADY focused—emit {\"action\":\"type\",\"text\":\"...\"} now instead of clicking again! "
+                                "Otherwise check the red crosshair and adjust coordinates or use a different action (like hotkey or move_window)."
                             )
                         else:
                             same_click_streak = 0
